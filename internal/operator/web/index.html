@@ -759,7 +759,7 @@
           </div>
           <div class="hint">
             Enter to send · Shift+Enter newline · <code>/commit &lt;msg&gt;</code> ·
-            <code>/consult [@node] [family]</code> · <code>/end &lt;id&gt;</code> · <code>/compact @agent</code> · ⚙ on an agent to change model/effort
+            <code>/consult [@node] [family]</code> · <code>/end &lt;id&gt;</code> · <code>/compact @agent</code> · <code>/clear @agent</code> · ⚙ on an agent to change model/effort
           </div>
         </div>
       </main>
@@ -1738,6 +1738,13 @@
         if (text.startsWith("/compact")) {
           const a = text.slice(8).trim().replace(/^@/, "");
           if (a) post("/operator/compact", { agent: a }).then(() => flash("compacting " + a + "…"));
+          ta.value = "";
+          grow();
+          return;
+        }
+        if (text.startsWith("/clear")) {
+          const a = text.slice(6).trim().replace(/^@/, "");
+          if (a) post("/operator/clear", { agent: a }).then(() => flash("clearing " + a + "'s session — respawns fresh…"));
           ta.value = "";
           grow();
           return;

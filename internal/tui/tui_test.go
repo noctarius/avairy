@@ -738,3 +738,15 @@ func TestCompactCommand(t *testing.T) {
 		t.Fatalf("compact target = %q, want linux", got)
 	}
 }
+
+// "/clear @agent" routes to Deps.ClearSession.
+func TestClearSessionCommand(t *testing.T) {
+	m, _, _ := newTestModel()
+	var got string
+	m.deps.ClearSession = func(agent string) { got = agent }
+	m.input.SetValue("/clear @linux")
+	m.submit()
+	if got != "linux" {
+		t.Fatalf("clear target = %q, want linux", got)
+	}
+}

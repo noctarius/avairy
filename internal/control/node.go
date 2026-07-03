@@ -49,6 +49,7 @@ type Node struct {
 	consults    []ConsultCommand // open/close consult commands from core (#24); TakeConsults drains
 	reconfigs   []ReconfigureCommand // model/effort changes from core; TakeReconfigures drains
 	compact     bool             // a pending "compact your agent's context" from core; TakeCompact drains
+	clearSess   bool             // a pending "clear session + respawn fresh" from core; TakeClearSession drains
 
 	reMu sync.Mutex // serializes re-enrollment so concurrent 401s don't stampede
 }
@@ -105,7 +106,7 @@ func (n *Node) Heartbeat() error {
 	if err := n.post(PathHeartbeat, n.sess(), HeartbeatRequest{NodeID: n.ID, Conflicts: n.ConflictPaths()}, &resp); err != nil {
 		return err
 	}
-	if resp.Directive != "" || len(resp.Unlock) > 0 || len(resp.Consults) > 0 || len(resp.Reconfigures) > 0 || resp.Compact {
+	if resp.Directive != "" || len(resp.Unlock) > 0 || len(resp.Consults) > 0 || len(resp.Reconfigures) > 0 || resp.Compact || resp.ClearSession {
 		n.mu.Lock()
 		if resp.Directive != "" {
 			n.directive = resp.Directive
@@ -115,6 +116,9 @@ func (n *Node) Heartbeat() error {
 		n.reconfigs = append(n.reconfigs, resp.Reconfigures...)
 		if resp.Compact {
 			n.compact = true
+		}
+		if resp.ClearSession {
+			n.clearSess = true
 		}
 		n.mu.Unlock()
 	}
@@ -145,6 +149,15 @@ func (n *Node) TakeCompact() bool {
 	defer n.mu.Unlock()
 	c := n.compact
 	n.compact = false
+	return c
+}
+
+// TakeClearSession reports (and clears) whether core asked this node to clear its agent's session.
+func (n *Node) TakeClearSession() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c := n.clearSess
+	n.clearSess = false
 	return c
 }
 

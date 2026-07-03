@@ -76,6 +76,8 @@ type Deps struct {
 	Configs func() []AgentConfig
 	// Compact asks a running agent to compact its context now. Nil disables the /compact command.
 	Compact func(agentID string)
+	// ClearSession discards a running agent's session and respawns it fresh. Nil disables /clear.
+	ClearSession func(agentID string)
 }
 
 // AgentConfig is one agent's reconfigure surface for the dialog: whether model/effort can change
@@ -570,6 +572,10 @@ func (m *Model) submit() tea.Cmd {
 		m.compactCmd(strings.TrimSpace(rest))
 		return nil
 	}
+	if rest, ok := strings.CutPrefix(text, "/clear"); ok {
+		m.clearSessionCmd(strings.TrimSpace(rest))
+		return nil
+	}
 	if m.deps.Inject == nil {
 		return nil
 	}
@@ -644,6 +650,21 @@ func (m *Model) compactCmd(arg string) {
 	}
 	m.deps.Compact(mention)
 	m.addConversation(helpStyle.Render("→ compacting " + mention + "…"))
+}
+
+// clearSessionCmd handles "/clear @agent": discard the agent's session and respawn it fresh.
+func (m *Model) clearSessionCmd(arg string) {
+	if m.deps.ClearSession == nil {
+		m.addConversation(helpStyle.Render("clear unavailable"))
+		return
+	}
+	mention, _ := splitMention(arg)
+	if mention == "" {
+		m.addConversation(helpStyle.Render("usage: /clear @agent (discards its session — fresh context)"))
+		return
+	}
+	m.deps.ClearSession(mention)
+	m.addConversation(helpStyle.Render("→ clearing " + mention + "'s session (respawns fresh when idle)…"))
 }
 
 func (m *Model) agentConfig(id string) *AgentConfig {

@@ -186,6 +186,7 @@ func (c *Client) Deps() tui.Deps {
 		Reconfigure:      c.reconfigure,
 		Configs:          c.configs,
 		Compact:          c.compact,
+		ClearSession:     c.clearSession,
 		Commit:           c.commit,
 	}
 	c.mu.Lock()
@@ -303,6 +304,10 @@ func (c *Client) reconfigure(agent, model, effort string) {
 
 func (c *Client) compact(agent string) {
 	_ = c.post(PathCompact, compactRequest{Agent: agent}, nil)
+}
+
+func (c *Client) clearSession(agent string) {
+	_ = c.post(PathClear, compactRequest{Agent: agent}, nil)
 }
 
 func (c *Client) commit(message string) (string, error) {

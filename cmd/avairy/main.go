@@ -228,6 +228,11 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 			sup.Compact()
 		}
 	}
+	svc.ClearSessionAgent = func(agentID string) {
+		if sup := localAgents.get(agentID); sup != nil {
+			sup.ClearSession()
+		}
+	}
 	opToken := *operatorToken
 	if opToken == "" {
 		opToken = operator.RandomToken()
@@ -442,6 +447,13 @@ func serveControlAPI(d controlDeps) func() {
 			return
 		}
 		core.QueueCompact(agentID)
+	}
+	svc.ClearSessionAgent = func(agentID string) {
+		if sup := localAgents.get(agentID); sup != nil {
+			sup.ClearSession()
+			return
+		}
+		core.QueueClearSession(agentID)
 	}
 	// Reconfigure options for the dialog: core-local agents from their supervisors, plus each
 	// agent-driving node (its modes come from the family, current model/effort from its enroll caps;

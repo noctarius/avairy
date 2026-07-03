@@ -230,11 +230,12 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 	// always set by now (the join's Bus or --core), so the proxy below has a target. reconfigCh
 	// carries operator model/effort changes from the heartbeat loop into the agent's run loop.
 	var reconfigCh chan control.ReconfigureCommand
-	var compactCh chan struct{}
+	var compactCh, clearCh chan struct{}
 	if *family != "" {
 		reconfigCh = make(chan control.ReconfigureCommand, 8)
 		compactCh = make(chan struct{}, 4)
-		if err := spawnAgent(ctx, n, *family, *id, *role, *model, *effort, *autoCompact, *ws, *proxy, mirrorDir, agent.SessionPersistent, *gateEdits, *idleSleep, reconfigCh, compactCh); err != nil {
+		clearCh = make(chan struct{}, 4)
+		if err := spawnAgent(ctx, n, *family, *id, *role, *model, *effort, *autoCompact, *ws, *proxy, mirrorDir, agent.SessionPersistent, *gateEdits, *idleSleep, reconfigCh, compactCh, clearCh); err != nil {
 			return fmt.Errorf("spawn agent: %w", err)
 		}
 	}
@@ -311,6 +312,12 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 			if n.TakeCompact() {
 				select {
 				case compactCh <- struct{}{}:
+				default:
+				}
+			}
+			if n.TakeClearSession() {
+				select {
+				case clearCh <- struct{}{}:
 				default:
 				}
 			}
@@ -417,7 +424,7 @@ func (m *nodeConsultMgr) apply(parent context.Context, cmd control.ConsultComman
 			fmt.Fprintln(os.Stderr, "consult workspace:", err)
 			return
 		}
-		if err := spawnAgent(cctx, m.n, fam, cmd.ID, nodeConsultRole, m.model, m.effort, 0, ws, proxyAddr, "", agent.SessionEphemeral, m.gateEdits, 0, nil, nil); err != nil {
+		if err := spawnAgent(cctx, m.n, fam, cmd.ID, nodeConsultRole, m.model, m.effort, 0, ws, proxyAddr, "", agent.SessionEphemeral, m.gateEdits, 0, nil, nil, nil); err != nil {
 			cancel()
 			fmt.Fprintln(os.Stderr, "consult spawn:", err)
 			return
@@ -459,7 +466,7 @@ func startConsultProxy(ctx context.Context, n *control.Node, coreMCP, id string,
 // respawns it on the next wake-worthy directed message (#28) — the node-side mirror of
 // internal/supervisor, over the HTTP pull/post transport instead of the in-process bus. A respawn
 // resumes the agent's session (so context survives sleep for families that support --resume).
-func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, model, effort string, autoCompact int, ws, proxy, mirrorDir string, mode agent.SessionMode, gateEdits bool, idle time.Duration, reconfig <-chan control.ReconfigureCommand, compact <-chan struct{}) error {
+func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, model, effort string, autoCompact int, ws, proxy, mirrorDir string, mode agent.SessionMode, gateEdits bool, idle time.Duration, reconfig <-chan control.ReconfigureCommand, compact, clear <-chan struct{}) error {
 	if role == "" {
 		role = defaultRole
 	}
@@ -568,6 +575,7 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 			sess            agent.Session
 			sessCancel      context.CancelFunc
 			pendingReconfig bool // a reconfigure awaits the next idle boundary to respawn
+			pendingClear    bool // a session-clear awaits idle: respawn fresh (sessionFile already wiped)
 		)
 		wakeUp := func(wasAsleep bool) bool {
 			if sess != nil {
@@ -693,6 +701,22 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 						}
 					}
 				}
+				// Apply a pending session-clear once idle: the sessionFile is already wiped, so the
+				// respawn starts a fresh (no-resume) context.
+				if pendingClear && sess != nil {
+					mu.Lock()
+					w := working
+					mu.Unlock()
+					if !w {
+						sessCancel()
+						_ = sess.Close()
+						sess, sessCancel = nil, nil
+						pendingClear = false
+						if wakeUp(false) {
+							_ = n.PostEvents([]control.AgentEventReport{{AgentID: agentID, Type: control.EventReconfigured, Text: "session cleared"}})
+						}
+					}
+				}
 			case cmd := <-reconfig:
 				applyReconfig(cmd)
 			case <-compact:
@@ -701,6 +725,13 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 						fmt.Fprintln(os.Stderr, "avairy node: compact:", err)
 					}
 				}
+			case <-clear:
+				// Discard the persisted session id now so any respawn is fresh; do the respawn at the
+				// next idle boundary (checked in the tick), never mid-turn.
+				if sessionFile != "" {
+					_ = os.Remove(sessionFile)
+				}
+				pendingClear = true
 			}
 		}
 	}()

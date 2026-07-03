@@ -300,3 +300,23 @@ func TestCompactCommandDelivery(t *testing.T) {
 		t.Fatal("compact should deliver once")
 	}
 }
+
+// A queued clear-session is delivered once, over the heartbeat.
+func TestClearSessionCommandDelivery(t *testing.T) {
+	core, srv := newCoreServer(t)
+	n := NewNode(srv.URL, "linux")
+	if err := n.Enroll(core.CurrentToken(), "linux", nil); err != nil {
+		t.Fatal(err)
+	}
+	core.QueueClearSession("linux")
+	if err := n.Heartbeat(); err != nil {
+		t.Fatal(err)
+	}
+	if !n.TakeClearSession() {
+		t.Fatal("expected a pending clear-session after heartbeat")
+	}
+	n.Heartbeat()
+	if n.TakeClearSession() {
+		t.Fatal("clear-session should deliver once")
+	}
+}

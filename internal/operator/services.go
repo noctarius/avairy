@@ -43,6 +43,9 @@ type Services struct {
 	// CompactAgent asks a running agent to compact its context now (claude /compact, codex
 	// thread/compact/start; ACP families no-op). nil disables the feature.
 	CompactAgent func(agentID string)
+	// ClearSessionAgent discards a running agent's session and respawns it with a fresh context.
+	// nil disables the feature.
+	ClearSessionAgent func(agentID string)
 }
 
 // Inject publishes a human message: target "" broadcasts, else it's an agent id. A leading "@<id> "
@@ -198,6 +201,13 @@ func (s *Services) Compact(agentID string) {
 	}
 }
 
+// ClearSession discards a running agent's session and respawns it fresh, if the feature is wired.
+func (s *Services) ClearSession(agentID string) {
+	if s.ClearSessionAgent != nil {
+		s.ClearSessionAgent(agentID)
+	}
+}
+
 // state assembles the snapshot the client reads while rendering.
 func (s *Services) state() State {
 	st := State{Roster: callOrNil(s.Roster)}
@@ -244,6 +254,7 @@ func (s *Services) Deps() tui.Deps {
 		Reconfigure:     s.Reconfigure,
 		Configs:         s.AgentConfigs,
 		Compact:         s.Compact,
+		ClearSession:    s.ClearSession,
 		Commit:          s.Commit,
 		PendingApprovals: func() []tui.ApprovalItem {
 			ps := s.Approvals.Pending()

@@ -128,6 +128,9 @@ type HeartbeatResponse struct {
 	Reconfigures []ReconfigureCommand `json:"reconfigures,omitempty"`
 	// Compact, when true, asks the node to compact its agent's context now.
 	Compact bool `json:"compact,omitempty"`
+	// ClearSession, when true, asks the node to discard its agent's persisted session id and respawn
+	// with a fresh (no-resume) context.
+	ClearSession bool `json:"clearSession,omitempty"`
 }
 
 // ConsultCommand tells a node to open or close an ephemeral consult agent (#24). For "open", Family

@@ -79,6 +79,7 @@ type Core struct {
 	consults   map[string][]ConsultCommand // nodeID -> queued open/close consult commands (#24)
 	reconfigs  map[string][]ReconfigureCommand // nodeID -> queued model/effort changes
 	compacts   map[string]bool                 // nodeID -> a pending "compact now" for its agent
+	clears     map[string]bool                 // nodeID -> a pending "clear session + respawn fresh"
 }
 
 // NewCore returns a Core backed by hub, journaling lifecycle events to jrnl.
@@ -99,6 +100,7 @@ func NewCore(hub *workspace.Hub, jrnl journal.Log) *Core {
 		consults:        make(map[string][]ConsultCommand),
 		reconfigs:       make(map[string][]ReconfigureCommand),
 		compacts:        make(map[string]bool),
+		clears:          make(map[string]bool),
 	}
 }
 
@@ -113,6 +115,13 @@ func (c *Core) QueueReconfigure(nodeID string, cmd ReconfigureCommand) {
 func (c *Core) QueueCompact(nodeID string) {
 	c.mu.Lock()
 	c.compacts[nodeID] = true
+	c.mu.Unlock()
+}
+
+// QueueClearSession asks a node to discard its agent's session and respawn fresh; next heartbeat.
+func (c *Core) QueueClearSession(nodeID string) {
+	c.mu.Lock()
+	c.clears[nodeID] = true
 	c.mu.Unlock()
 }
 
@@ -407,8 +416,10 @@ func (c *Core) handleHeartbeat(nodeID string, w http.ResponseWriter, r *http.Req
 	delete(c.reconfigs, nodeID)
 	compact := c.compacts[nodeID]
 	delete(c.compacts, nodeID)
+	clear := c.clears[nodeID]
+	delete(c.clears, nodeID)
 	c.mu.Unlock()
-	writeJSON(w, HeartbeatResponse{Directive: dir, Unlock: unlock, Consults: consults, Reconfigures: reconfigs, Compact: compact})
+	writeJSON(w, HeartbeatResponse{Directive: dir, Unlock: unlock, Consults: consults, Reconfigures: reconfigs, Compact: compact, ClearSession: clear})
 }
 
 func (c *Core) handlePush(nodeID string, w http.ResponseWriter, r *http.Request) {

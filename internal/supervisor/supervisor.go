@@ -33,6 +33,7 @@ type Supervisor struct {
 	waker    *bus.Waker
 	reconfig chan reconfigReq
 	compact  chan struct{} // operator "compact now" requests
+	clear    chan struct{} // operator "clear session + respawn fresh" requests
 	turnDone chan struct{} // event goroutine pokes this when a turn ends, so pending respawns fire
 
 	caps agent.Capabilities // reconfigure modes + effort levels for the operator dialog
@@ -54,6 +55,7 @@ func New(id string, roles []string, spawn Spawn, b *bus.Bus, jrnl journal.Log, i
 		model: model, effort: effort, caps: caps,
 		reconfig: make(chan reconfigReq, 8),
 		compact:  make(chan struct{}, 4),
+		clear:    make(chan struct{}, 4),
 		turnDone: make(chan struct{}, 1),
 	}
 }
@@ -63,6 +65,15 @@ func New(id string, roles []string, spawn Spawn, b *bus.Bus, jrnl journal.Log, i
 func (s *Supervisor) Compact() {
 	select {
 	case s.compact <- struct{}{}:
+	default:
+	}
+}
+
+// ClearSession discards the agent's session and respawns it with a fresh context (operator-triggered).
+// Best-effort. Core-local sessions never resume, so the respawn is inherently a clean start.
+func (s *Supervisor) ClearSession() {
+	select {
+	case s.clear <- struct{}{}:
 	default:
 	}
 }
@@ -106,6 +117,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 		sessCancel      context.CancelFunc
 		dead            chan struct{} // closed when the current session's event stream ends
 		pendingReconfig bool          // a reconfigure awaits the next idle boundary to respawn
+		pendingClear    bool          // a session-clear awaits the next idle boundary to respawn fresh
 	)
 
 	// wakeUp spawns a session (if asleep) and starts draining its events into the journal. wasAsleep
@@ -212,6 +224,25 @@ func (s *Supervisor) Run(ctx context.Context) {
 			respawn()
 		}
 	}
+	// maybeClear applies a pending session-clear once idle: respawn (fresh, since core-local sessions
+	// don't resume). Asleep → nothing to do; the next wake is already a fresh session.
+	maybeClear := func() {
+		if !pendingClear {
+			return
+		}
+		if sess == nil {
+			pendingClear = false
+			return
+		}
+		s.mu.Lock()
+		working := s.working
+		s.mu.Unlock()
+		if !working {
+			respawn()
+			pendingClear = false
+			s.jrnl.Append(journal.KindSystem, s.id, map[string]any{"event": "session_cleared"})
+		}
+	}
 	// applyReconfig records the desired model/effort and applies it: live via the session's
 	// Reconfigurer where the family supports it, else a respawn deferred to the next idle boundary.
 	applyReconfig := func(req reconfigReq) {
@@ -279,8 +310,12 @@ func (s *Supervisor) Run(ctx context.Context) {
 					s.jrnl.Append(journal.KindSystem, s.id, map[string]any{"event": "compact_error", "error": err.Error()})
 				}
 			}
+		case <-s.clear:
+			pendingClear = true
+			maybeClear() // respawn fresh now if idle, else when the turn ends
 		case <-s.turnDone:
-			maybeRespawn() // a turn just ended — apply a pending reconfigure now
+			maybeRespawn() // a turn just ended — apply a pending reconfigure…
+			maybeClear()   // …or a pending session-clear
 		case msg, ok := <-inbox:
 			if !ok {
 				if sessCancel != nil {
