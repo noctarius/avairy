@@ -46,6 +46,23 @@ func TestParseLine_AssistantText(t *testing.T) {
 	}
 }
 
+// claude sometimes sends message.content as a plain STRING (user echoes, synthetic messages, and
+// /compact status) rather than an array of blocks — it must parse, not error out and drop the line.
+func TestParseLine_StringContent(t *testing.T) {
+	// user echo with string content → no error, no spurious event.
+	evs, _ := parseLine([]byte(`{"type":"user","message":{"role":"user","content":"/compact"}}`))
+	for _, e := range evs {
+		if e.Type == agent.EventError {
+			t.Fatalf("string content should parse, got error: %s", e.Text)
+		}
+	}
+	// assistant with string content → one text event (a synthetic message), not dropped.
+	evs2, _ := parseLine([]byte(`{"type":"assistant","message":{"role":"assistant","content":"Not enough messages to compact."}}`))
+	if len(evs2) != 1 || evs2[0].Type != agent.EventText || evs2[0].Text != "Not enough messages to compact." {
+		t.Fatalf("assistant string content should be one text event, got %+v", evs2)
+	}
+}
+
 func TestParseLine_Thinking(t *testing.T) {
 	evs, _ := parseLine([]byte(lineThinking))
 	if len(evs) != 1 || evs[0].Type != agent.EventReasoning || evs[0].Text != "Let me check the failing test first." {

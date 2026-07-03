@@ -1,6 +1,7 @@
 package claudecode
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"avairy/internal/agent"
@@ -28,9 +29,33 @@ type rawLine struct {
 }
 
 type rawMessage struct {
-	Role    string     `json:"role"`
-	Content []rawBlock `json:"content"`
-	Usage   *rawUsage  `json:"usage"`
+	Role    string    `json:"role"`
+	Content blockList `json:"content"`
+	Usage   *rawUsage `json:"usage"`
+}
+
+// blockList decodes message.content, which claude sends EITHER as an array of typed blocks (the
+// usual assistant message) OR as a plain string (user echoes and synthetic messages — e.g. slash
+// commands and /compact status). A bare string becomes a single text block, so such a line parses
+// instead of being dropped with "cannot unmarshal string into []rawBlock".
+type blockList []rawBlock
+
+func (bl *blockList) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) > 0 && b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*bl = blockList{{Type: "text", Text: s}}
+		return nil
+	}
+	var blocks []rawBlock
+	if err := json.Unmarshal(b, &blocks); err != nil {
+		return err
+	}
+	*bl = blocks
+	return nil
 }
 
 type rawBlock struct {
