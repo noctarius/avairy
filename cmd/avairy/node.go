@@ -46,6 +46,7 @@ func nodeCommand() *cli.Command {
 				&cli.StringFlag{Name: "family", Usage: "spawn & drive the agent here: claude | codex | copilot | grok (empty = proxy only)"},
 				&cli.StringFlag{Name: "model", Usage: "model for the spawned agent (family default if empty)"},
 			&cli.StringFlag{Name: "effort", Usage: "reasoning effort for the spawned agent (family-specific, e.g. claude low|medium|high|xhigh|max; empty = family default)"},
+			&cli.IntFlag{Name: "auto-compact", Usage: "auto-compact the agent's context past this many tokens so long sessions don't blow the window (codex model_auto_compact_token_limit; 0 = family default)"},
 				&cli.StringFlag{Name: "role", Usage: "system prompt / role for the spawned agent"},
 				&cli.BoolFlag{Name: "gate-edits", Usage: "also require operator approval for file edits"},
 				&cli.StringFlag{Name: "ca", Usage: "PEM cert/CA to trust for an https core (self-signed/internal CA)"},
@@ -91,6 +92,7 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 	family := ref(cmd.String("family"))
 	model := ref(cmd.String("model"))
 	effort := ref(cmd.String("effort"))
+	autoCompact := ref(int(cmd.Int("auto-compact")))
 	role := ref(cmd.String("role"))
 	gateEdits := ref(cmd.Bool("gate-edits"))
 	caFile := ref(cmd.String("ca"))
@@ -230,7 +232,7 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 	var reconfigCh chan control.ReconfigureCommand
 	if *family != "" {
 		reconfigCh = make(chan control.ReconfigureCommand, 8)
-		if err := spawnAgent(ctx, n, *family, *id, *role, *model, *effort, *ws, *proxy, mirrorDir, agent.SessionPersistent, *gateEdits, *idleSleep, reconfigCh); err != nil {
+		if err := spawnAgent(ctx, n, *family, *id, *role, *model, *effort, *autoCompact, *ws, *proxy, mirrorDir, agent.SessionPersistent, *gateEdits, *idleSleep, reconfigCh); err != nil {
 			return fmt.Errorf("spawn agent: %w", err)
 		}
 	}
@@ -407,7 +409,7 @@ func (m *nodeConsultMgr) apply(parent context.Context, cmd control.ConsultComman
 			fmt.Fprintln(os.Stderr, "consult workspace:", err)
 			return
 		}
-		if err := spawnAgent(cctx, m.n, fam, cmd.ID, nodeConsultRole, m.model, m.effort, ws, proxyAddr, "", agent.SessionEphemeral, m.gateEdits, 0, nil); err != nil {
+		if err := spawnAgent(cctx, m.n, fam, cmd.ID, nodeConsultRole, m.model, m.effort, 0, ws, proxyAddr, "", agent.SessionEphemeral, m.gateEdits, 0, nil); err != nil {
 			cancel()
 			fmt.Fprintln(os.Stderr, "consult spawn:", err)
 			return
@@ -449,7 +451,7 @@ func startConsultProxy(ctx context.Context, n *control.Node, coreMCP, id string,
 // respawns it on the next wake-worthy directed message (#28) — the node-side mirror of
 // internal/supervisor, over the HTTP pull/post transport instead of the in-process bus. A respawn
 // resumes the agent's session (so context survives sleep for families that support --resume).
-func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, model, effort, ws, proxy, mirrorDir string, mode agent.SessionMode, gateEdits bool, idle time.Duration, reconfig <-chan control.ReconfigureCommand) error {
+func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, model, effort string, autoCompact int, ws, proxy, mirrorDir string, mode agent.SessionMode, gateEdits bool, idle time.Duration, reconfig <-chan control.ReconfigureCommand) error {
 	if role == "" {
 		role = defaultRole
 	}
@@ -503,13 +505,14 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 		spModel, spEffort := curModel, curEffort
 		mu.Unlock()
 		cfg := agent.SessionConfig{
-			AgentID:   agentID,
-			Role:      role,
-			Mode:      mode,
-			Workspace: ws,
-			Model:     spModel,
-			Effort:    spEffort,
-			MCP:       []agent.MCPServer{{Name: "avairy", Type: "http", URL: proxyURL}},
+			AgentID:           agentID,
+			Role:              role,
+			Mode:              mode,
+			Workspace:         ws,
+			Model:             spModel,
+			Effort:            spEffort,
+			AutoCompactTokens: autoCompact,
+			MCP:               []agent.MCPServer{{Name: "avairy", Type: "http", URL: proxyURL}},
 		}
 		if sessionFile != "" {
 			if prev := readSession(sessionFile); prev != "" {

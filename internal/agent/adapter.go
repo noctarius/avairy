@@ -129,6 +129,10 @@ type SessionConfig struct {
 	MCP       []MCPServer // the bus, plus any extra servers
 	Model     string      // optional family-specific model id
 	Effort    string      // optional reasoning-effort level (family-specific: e.g. claude low|medium|high|xhigh|max, codex model_reasoning_effort)
+	// AutoCompactTokens caps a session's active context: when it grows past this many tokens the
+	// family auto-compacts, so a long session doesn't blow the window (codex
+	// model_auto_compact_token_limit). 0 = family default. Family-specific: claude/ACP self-manage.
+	AutoCompactTokens int
 }
 
 // Adapter is the per-family driver (DESIGN.md §3). One Adapter instance can start many

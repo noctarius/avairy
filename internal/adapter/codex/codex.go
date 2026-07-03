@@ -67,6 +67,7 @@ func (a *Adapter) Start(ctx context.Context, cfg agent.SessionConfig) (agent.Ses
 	args := []string{"app-server", "--stdio"}
 	args = append(args, mcpConfigArgs(cfg)...)
 	args = append(args, reasoningArgs(cfg.Effort)...)
+	args = append(args, autoCompactArgs(cfg.AutoCompactTokens)...)
 	args = append(args, a.ExtraArgs...)
 
 	cmd := exec.CommandContext(ctx, a.bin(), args...)
@@ -369,6 +370,15 @@ func reasoningArgs(effort string) []string {
 		return nil
 	}
 	return []string{"-c", fmt.Sprintf("model_reasoning_effort=%q", effort)}
+}
+
+// autoCompactArgs caps the active context so a long session auto-compacts before it blows the
+// window, via `-c model_auto_compact_token_limit` (0 = leave the default).
+func autoCompactArgs(tokens int) []string {
+	if tokens <= 0 {
+		return nil
+	}
+	return []string{"-c", fmt.Sprintf("model_auto_compact_token_limit=%d", tokens)}
 }
 
 // mcpConfigArgs renders cfg.MCP into `-c` config overrides the app-server accepts. Codex

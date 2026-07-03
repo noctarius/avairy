@@ -142,3 +142,14 @@ func TestParseModelList(t *testing.T) {
 		t.Fatal("bad json should parse to nil")
 	}
 }
+
+// autoCompactArgs sets codex's model_auto_compact_token_limit via -c when a limit is given.
+func TestAutoCompactArgs(t *testing.T) {
+	if got := autoCompactArgs(0); got != nil {
+		t.Fatalf("no limit should yield no args, got %v", got)
+	}
+	got := autoCompactArgs(120000)
+	if len(got) != 2 || got[0] != "-c" || got[1] != "model_auto_compact_token_limit=120000" {
+		t.Fatalf("autoCompactArgs(120000) = %v", got)
+	}
+}
