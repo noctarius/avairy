@@ -137,6 +137,9 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 		if err := os.MkdirAll(*ws, 0o755); err != nil {
 			return fmt.Errorf("workspace: %w", err)
 		}
+		// Self-ignore the node's <ws>/.avairy (mirror, session, scratch) so it's never committed to
+		// the synced project repo.
+		_ = control.EnsureStateDir(filepath.Join(*ws, ".avairy"))
 	}
 
 	n := control.NewNode(*core, *id)

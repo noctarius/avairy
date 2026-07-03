@@ -153,6 +153,10 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	// mtlsEnabled ("cert-only, no token") is the default and only relaxes when tokens are allowed.
 	mtlsEnabled := !*allowTokenJoin
 
+	// Self-ignore .avairy so its journal / hub / CA key can never be accidentally committed to the
+	// project repo (even without --tls-auto, which is what also calls this via EnsureCA).
+	_ = control.EnsureStateDir(".avairy")
+
 	// Durable, append-only journal (DESIGN.md §10) under .avairy/; falls back to memory-only.
 	// On restart, replay the persisted log so both the board and the TUI history resume.
 	journalPath := filepath.Join(".avairy", "journal.jsonl")

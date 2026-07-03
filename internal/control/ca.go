@@ -32,6 +32,10 @@ type CA struct {
 
 // EnsureCA loads the CA from dir (ca.crt + ca.key) or generates and persists a new one.
 func EnsureCA(dir string) (*CA, error) {
+	// Self-ignore the state dir before the CA private key lands in it — it must never reach git.
+	if err := EnsureStateDir(dir); err != nil {
+		return nil, err
+	}
 	certPath, keyPath := filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key")
 	if cp, err := os.ReadFile(certPath); err == nil {
 		if kp, err := os.ReadFile(keyPath); err == nil {
