@@ -804,6 +804,7 @@
       const agentCost = {}; // id -> spend USD (#26)
       const agentOver = new Set(); // ids over budget (#26)
       const configs = new Map(); // id -> reconfigure options (modes, models, current)
+      const openConflicts = new Set(); // conflict ids whose overview is expanded (survives re-render)
       let cost = 0;
       const $ = (id) => document.getElementById(id);
 
@@ -1631,13 +1632,17 @@
           <button class="alt" data-d="resolve">Resolve</button>
           <button class="no" data-d="overview">Overview</button></div>`;
             d.querySelector(".head").textContent = "node " + cf.path;
-            d.querySelector(".ov").textContent = cf.detail || "";
+            const ov = d.querySelector(".ov");
+            ov.textContent = cf.detail || "";
+            if (openConflicts.has(cf.id)) ov.style.display = "block"; // restore across the 2s refresh
             d.querySelectorAll(".acts button").forEach(
               (b) =>
                 (b.onclick = () => {
                   if (b.dataset.d === "overview") {
-                    const ov = d.querySelector(".ov");
-                    ov.style.display = ov.style.display === "none" ? "block" : "none";
+                    const open = ov.style.display === "none";
+                    ov.style.display = open ? "block" : "none";
+                    if (open) openConflicts.add(cf.id);
+                    else openConflicts.delete(cf.id);
                     return;
                   }
                   post("/operator/conflict", { ID: cf.id, Decision: b.dataset.d, Target: "" }).then(refresh);
