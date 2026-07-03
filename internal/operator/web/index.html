@@ -825,9 +825,13 @@
         const l = $("log");
         return l.scrollHeight - l.scrollTop - l.clientHeight < 90;
       }
-      function toBottom() {
+      function toBottom(instant) {
         const l = $("log");
-        l.scrollTop = l.scrollHeight;
+        // #log has scroll-behavior: smooth (nice for live nudges), but the initial jump to the tail
+        // is a huge distance over freshly-rendered rows — animate that and it lands short. instant
+        // bypasses the CSS animation for the boot jump.
+        if (instant) l.scrollTo({ top: l.scrollHeight, behavior: "instant" });
+        else l.scrollTop = l.scrollHeight;
       }
 
       // ---- virtualized transcript ----
@@ -1805,7 +1809,8 @@
             renderTail();
             renderFleet();
             renderWorking();
-            requestAnimationFrame(toBottom);
+            toBottom(true); // instant jump to the newest…
+            requestAnimationFrame(() => toBottom(true)); // …re-assert after tall markdown/tables lay out
           }
         });
         es.onopen = live;
