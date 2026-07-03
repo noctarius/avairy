@@ -6,12 +6,16 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"avairy/internal/agent"
 	"avairy/internal/board"
 	"avairy/internal/bus"
 	"avairy/internal/journal"
 )
+
+// plain strips ANSI so assertions match the visible text regardless of glamour's dark/light styling.
+func plain(s string) string { return ansi.Strip(s) }
 
 func convText(m *Model) string {
 	var b []string
@@ -153,7 +157,7 @@ func TestApplyAndView(t *testing.T) {
 	m.apply(journal.Record{Seq: 2, Kind: journal.KindAgentEvent, Actor: "alice",
 		Data: agent.Event{Type: agent.EventText, Text: "on it"}})
 
-	v := m.render()
+	v := plain(m.render())
 	for _, want := range []string{"repro it", "on it", "alice"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("view missing %q:\n%s", want, v)
@@ -450,7 +454,7 @@ func TestMessageMarkdownRendered(t *testing.T) {
 	m, _, _ := newTestModel()
 	m.apply(journal.Record{Seq: 1, Kind: journal.KindMessage, Actor: "human",
 		Data: bus.Message{From: "human", To: bus.Agent("linux"), Body: "try:\n\n```c\nint x = 1;\n```"}})
-	got := convText(m)
+	got := plain(convText(m))
 	if strings.Contains(got, "```") {
 		t.Fatalf("code fences should be rendered away, not shown raw:\n%s", got)
 	}
@@ -715,7 +719,7 @@ func TestMultilineAgentMessage(t *testing.T) {
 	m.height = 40 // plenty of room
 	m.apply(journal.Record{Seq: 1, Kind: journal.KindAgentEvent, Actor: "claude",
 		Data: agent.Event{Type: agent.EventText, Text: "Once approved I'll:\n- step one\n- step two"}})
-	v := m.render()
+	v := plain(m.render())
 	for _, want := range []string{"Once approved I'll:", "step one", "step two"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("render missing %q:\n%s", want, v)

@@ -224,6 +224,8 @@ type Model struct {
 
 	md      *glamour.TermRenderer // markdown renderer for agent text (#23); rebuilt on width change
 	mdWidth int
+	dark    bool // terminal has a dark background (from Bubble Tea's RequestBackgroundColor); default true
+	mdDark  bool // the dark/light the cached renderer was built for, so a change rebuilds it
 
 	zones *zones        // click regions recorded on each render, for mouse hit-testing (#37)
 	spin  spinner.Model // animated spinner shown next to a working agent (like the web, #37)
@@ -236,12 +238,20 @@ type Model struct {
 // changes; on any failure it falls back to the raw text, so rendering never loses content.
 func (m *Model) markdown(s string) string {
 	w := max(m.width-4, 20)
-	if m.md == nil || m.mdWidth != w {
-		r, err := glamour.NewTermRenderer(glamour.WithAutoStyle(), glamour.WithWordWrap(w))
+	if m.md == nil || m.mdWidth != w || m.mdDark != m.dark {
+		// Pick the style explicitly — NOT glamour.WithAutoStyle(), which queries the terminal
+		// background (OSC 11) itself, behind Bubble Tea's back while it owns stdin in raw mode; the
+		// reply ("…rgb:0000/0000/0000") then leaks into the input box. We learn dark/light from Bubble
+		// Tea's own background query instead (see RequestBackgroundColor in Init).
+		style := "dark"
+		if !m.dark {
+			style = "light"
+		}
+		r, err := glamour.NewTermRenderer(glamour.WithStandardStyle(style), glamour.WithWordWrap(w))
 		if err != nil {
 			return s
 		}
-		m.md, m.mdWidth = r, w
+		m.md, m.mdWidth, m.mdDark = r, w, m.dark
 	}
 	out, err := m.md.Render(s)
 	if err != nil {
@@ -316,6 +326,7 @@ func NewModel(deps Deps) *Model {
 		sub:          sub,
 		width:        100,
 		height:       30,
+		dark:         true, // assume a dark terminal until RequestBackgroundColor says otherwise
 		input:        ta,
 		agents:       make(map[string]*agentState),
 		control:      deps.Control,
@@ -350,7 +361,9 @@ func (m *Model) refreshRoster() {
 }
 
 func (m *Model) Init() tea.Cmd {
-	return tea.Batch(m.input.Focus(), listen(m.sub), m.spin.Tick)
+	// Ask Bubble Tea (which owns stdin and parses the reply correctly) for the terminal background,
+	// so glamour doesn't have to query it itself and leak the response into the input.
+	return tea.Batch(m.input.Focus(), listen(m.sub), m.spin.Tick, tea.RequestBackgroundColor)
 }
 
 func listen(sub <-chan journal.Record) tea.Cmd {
@@ -377,6 +390,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spin, cmd = m.spin.Update(msg) // advances the frame and reschedules the next tick
 		return m, cmd
+
+	case tea.BackgroundColorMsg:
+		if dark := msg.IsDark(); dark != m.dark {
+			m.dark = dark
+			m.md = nil // rebuild the markdown renderer with the matching light/dark style
+		}
+		return m, nil
 
 	case tea.MouseClickMsg:
 		if m.diffOpen || msg.Button != tea.MouseLeft {
