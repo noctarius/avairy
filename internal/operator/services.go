@@ -40,6 +40,9 @@ type Services struct {
 	// AgentConfigs returns each agent's reconfigure options (modes, model list, current values) for
 	// the operator dialog. nil → none.
 	AgentConfigs func() []tui.AgentConfig
+	// CompactAgent asks a running agent to compact its context now (claude /compact, codex
+	// thread/compact/start; ACP families no-op). nil disables the feature.
+	CompactAgent func(agentID string)
 }
 
 // Inject publishes a human message: target "" broadcasts, else it's an agent id. A leading "@<id> "
@@ -188,6 +191,13 @@ func (s *Services) Reconfigure(agentID, model, effort string) {
 	}
 }
 
+// Compact triggers an on-demand context compaction of a running agent, if the feature is wired.
+func (s *Services) Compact(agentID string) {
+	if s.CompactAgent != nil {
+		s.CompactAgent(agentID)
+	}
+}
+
 // state assembles the snapshot the client reads while rendering.
 func (s *Services) state() State {
 	st := State{Roster: callOrNil(s.Roster)}
@@ -233,6 +243,7 @@ func (s *Services) Deps() tui.Deps {
 		CloseConsult:    s.CloseConsult,
 		Reconfigure:     s.Reconfigure,
 		Configs:         s.AgentConfigs,
+		Compact:         s.Compact,
 		Commit:          s.Commit,
 		PendingApprovals: func() []tui.ApprovalItem {
 			ps := s.Approvals.Pending()

@@ -48,6 +48,7 @@ type Node struct {
 	unlock      []string         // paths resolved via resolve_conflict to unlock + re-pull (#22)
 	consults    []ConsultCommand // open/close consult commands from core (#24); TakeConsults drains
 	reconfigs   []ReconfigureCommand // model/effort changes from core; TakeReconfigures drains
+	compact     bool             // a pending "compact your agent's context" from core; TakeCompact drains
 
 	reMu sync.Mutex // serializes re-enrollment so concurrent 401s don't stampede
 }
@@ -104,7 +105,7 @@ func (n *Node) Heartbeat() error {
 	if err := n.post(PathHeartbeat, n.sess(), HeartbeatRequest{NodeID: n.ID, Conflicts: n.ConflictPaths()}, &resp); err != nil {
 		return err
 	}
-	if resp.Directive != "" || len(resp.Unlock) > 0 || len(resp.Consults) > 0 || len(resp.Reconfigures) > 0 {
+	if resp.Directive != "" || len(resp.Unlock) > 0 || len(resp.Consults) > 0 || len(resp.Reconfigures) > 0 || resp.Compact {
 		n.mu.Lock()
 		if resp.Directive != "" {
 			n.directive = resp.Directive
@@ -112,6 +113,9 @@ func (n *Node) Heartbeat() error {
 		n.unlock = append(n.unlock, resp.Unlock...)
 		n.consults = append(n.consults, resp.Consults...)
 		n.reconfigs = append(n.reconfigs, resp.Reconfigures...)
+		if resp.Compact {
+			n.compact = true
+		}
 		n.mu.Unlock()
 	}
 	return nil
@@ -133,6 +137,15 @@ func (n *Node) TakeReconfigures() []ReconfigureCommand {
 	r := n.reconfigs
 	n.reconfigs = nil
 	return r
+}
+
+// TakeCompact reports (and clears) whether core asked this node to compact its agent's context.
+func (n *Node) TakeCompact() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c := n.compact
+	n.compact = false
+	return c
 }
 
 // TakeUnlocks returns and clears paths the agent resolved via resolve_conflict (#22).

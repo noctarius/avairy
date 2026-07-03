@@ -280,3 +280,23 @@ func TestEphemeralNodeForgottenOnDisconnect(t *testing.T) {
 		t.Fatalf("OnForget = %v, want [temp]", forgot)
 	}
 }
+
+// A queued compact is delivered once, over the heartbeat.
+func TestCompactCommandDelivery(t *testing.T) {
+	core, srv := newCoreServer(t)
+	n := NewNode(srv.URL, "linux")
+	if err := n.Enroll(core.CurrentToken(), "linux", nil); err != nil {
+		t.Fatal(err)
+	}
+	core.QueueCompact("linux")
+	if err := n.Heartbeat(); err != nil {
+		t.Fatal(err)
+	}
+	if !n.TakeCompact() {
+		t.Fatal("expected a pending compact after heartbeat")
+	}
+	n.Heartbeat() // delivered once
+	if n.TakeCompact() {
+		t.Fatal("compact should deliver once")
+	}
+}

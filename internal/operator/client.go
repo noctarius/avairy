@@ -185,6 +185,7 @@ func (c *Client) Deps() tui.Deps {
 		CloseConsult:     c.closeConsult,
 		Reconfigure:      c.reconfigure,
 		Configs:          c.configs,
+		Compact:          c.compact,
 		Commit:           c.commit,
 	}
 	c.mu.Lock()
@@ -298,6 +299,10 @@ func (c *Client) closeConsult(id string) bool {
 
 func (c *Client) reconfigure(agent, model, effort string) {
 	_ = c.post(PathReconfigure, reconfigureRequest{Agent: agent, Model: model, Effort: effort}, nil)
+}
+
+func (c *Client) compact(agent string) {
+	_ = c.post(PathCompact, compactRequest{Agent: agent}, nil)
 }
 
 func (c *Client) commit(message string) (string, error) {

@@ -160,6 +160,15 @@ func (s *session) Send(ctx context.Context, text string, d agent.Delivery) error
 	})
 }
 
+// Compact triggers claude's on-demand compaction by sending the /compact slash command as a user
+// message (the CLI's slash dispatcher fires it over stream-json; it emits a compacting/compact_result
+// status the operator sees). Applied at the next turn boundary like any user message.
+func (s *session) Compact(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.enc.Encode(inputMessage{Type: "user", Message: inputMessageBody{Role: "user", Content: "/compact"}})
+}
+
 // controlRequest is the stream-json control channel (verified: set_model switches the model live;
 // the model flips on the next turn). request_id is echoed back on a control_response.
 type controlRequest struct {

@@ -722,3 +722,15 @@ func TestMultilineAgentMessage(t *testing.T) {
 		}
 	}
 }
+
+// "/compact @agent" routes to Deps.Compact.
+func TestCompactCommand(t *testing.T) {
+	m, _, _ := newTestModel()
+	var got string
+	m.deps.Compact = func(agent string) { got = agent }
+	m.input.SetValue("/compact @linux")
+	m.submit()
+	if got != "linux" {
+		t.Fatalf("compact target = %q, want linux", got)
+	}
+}

@@ -32,6 +32,7 @@ type Supervisor struct {
 	idle     time.Duration // 0 = never sleep
 	waker    *bus.Waker
 	reconfig chan reconfigReq
+	compact  chan struct{} // operator "compact now" requests
 	turnDone chan struct{} // event goroutine pokes this when a turn ends, so pending respawns fire
 
 	caps agent.Capabilities // reconfigure modes + effort levels for the operator dialog
@@ -52,7 +53,17 @@ func New(id string, roles []string, spawn Spawn, b *bus.Bus, jrnl journal.Log, i
 		id: id, roles: roles, spawn: spawn, b: b, jrnl: jrnl, idle: idle, waker: bus.NewWaker(),
 		model: model, effort: effort, caps: caps,
 		reconfig: make(chan reconfigReq, 8),
+		compact:  make(chan struct{}, 4),
 		turnDone: make(chan struct{}, 1),
+	}
+}
+
+// Compact requests an on-demand context compaction of the running agent (operator-triggered).
+// Best-effort: dropped only if a burst overflows the small queue.
+func (s *Supervisor) Compact() {
+	select {
+	case s.compact <- struct{}{}:
+	default:
 	}
 }
 
@@ -262,6 +273,12 @@ func (s *Supervisor) Run(ctx context.Context) {
 			}
 		case req := <-s.reconfig:
 			applyReconfig(req)
+		case <-s.compact:
+			if cp, ok := sess.(agent.Compactor); ok && sess != nil {
+				if err := cp.Compact(ctx); err != nil {
+					s.jrnl.Append(journal.KindSystem, s.id, map[string]any{"event": "compact_error", "error": err.Error()})
+				}
+			}
 		case <-s.turnDone:
 			maybeRespawn() // a turn just ended — apply a pending reconfigure now
 		case msg, ok := <-inbox:

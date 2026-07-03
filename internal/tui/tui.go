@@ -74,6 +74,8 @@ type Deps struct {
 	// Configs returns each agent's reconfigure options (modes, model list, current values) for the
 	// reconfigure dialog. Nil disables it.
 	Configs func() []AgentConfig
+	// Compact asks a running agent to compact its context now. Nil disables the /compact command.
+	Compact func(agentID string)
 }
 
 // AgentConfig is one agent's reconfigure surface for the dialog: whether model/effort can change
@@ -544,6 +546,10 @@ func (m *Model) submit() tea.Cmd {
 		m.reconfigureCmd(strings.TrimSpace(rest))
 		return nil
 	}
+	if rest, ok := strings.CutPrefix(text, "/compact"); ok {
+		m.compactCmd(strings.TrimSpace(rest))
+		return nil
+	}
 	if m.deps.Inject == nil {
 		return nil
 	}
@@ -603,6 +609,21 @@ func (m *Model) reconfigureCmd(arg string) {
 		msg += " (restarts when idle)"
 	}
 	m.addConversation(helpStyle.Render(msg))
+}
+
+// compactCmd handles "/compact @agent": ask an agent to compact its context now.
+func (m *Model) compactCmd(arg string) {
+	if m.deps.Compact == nil {
+		m.addConversation(helpStyle.Render("compact unavailable"))
+		return
+	}
+	mention, _ := splitMention(arg)
+	if mention == "" {
+		m.addConversation(helpStyle.Render("usage: /compact @agent"))
+		return
+	}
+	m.deps.Compact(mention)
+	m.addConversation(helpStyle.Render("→ compacting " + mention + "…"))
 }
 
 func (m *Model) agentConfig(id string) *AgentConfig {

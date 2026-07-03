@@ -222,6 +222,12 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 		}
 	}
 	svc.AgentConfigs = localConfigs // serveControlAPI extends this with node agents
+	// Compact a core-local agent directly; serveControlAPI overrides this to also route to nodes.
+	svc.CompactAgent = func(agentID string) {
+		if sup := localAgents.get(agentID); sup != nil {
+			sup.Compact()
+		}
+	}
 	opToken := *operatorToken
 	if opToken == "" {
 		opToken = operator.RandomToken()
@@ -428,6 +434,14 @@ func serveControlAPI(d controlDeps) func() {
 			return
 		}
 		core.QueueReconfigure(agentID, control.ReconfigureCommand{AgentID: agentID, Model: rcModel, Effort: rcEffort})
+	}
+	// Compact routing: a core-local agent's supervisor directly, else queue it for the matching node.
+	svc.CompactAgent = func(agentID string) {
+		if sup := localAgents.get(agentID); sup != nil {
+			sup.Compact()
+			return
+		}
+		core.QueueCompact(agentID)
 	}
 	// Reconfigure options for the dialog: core-local agents from their supervisors, plus each
 	// agent-driving node (its modes come from the family, current model/effort from its enroll caps;

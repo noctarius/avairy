@@ -126,6 +126,8 @@ type HeartbeatResponse struct {
 	// Reconfigures are operator model/effort changes for this node's agent — applied live where the
 	// family supports it, else on the next idle boundary as a respawn.
 	Reconfigures []ReconfigureCommand `json:"reconfigures,omitempty"`
+	// Compact, when true, asks the node to compact its agent's context now.
+	Compact bool `json:"compact,omitempty"`
 }
 
 // ConsultCommand tells a node to open or close an ephemeral consult agent (#24). For "open", Family

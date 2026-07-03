@@ -53,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(PathApproval, s.auth(s.handleApproval))
 	mux.HandleFunc(PathConflict, s.auth(s.handleConflict))
 	mux.HandleFunc(PathReconfigure, s.auth(s.handleReconfigure))
+	mux.HandleFunc(PathCompact, s.auth(s.handleCompact))
 	mux.HandleFunc(PathCommit, s.auth(s.handleCommit))
 	mux.HandleFunc(PathToken, s.auth(s.handleToken))
 	mux.HandleFunc(PathConsult, s.auth(s.handleConsult))
@@ -203,6 +204,15 @@ func (s *Server) handleReconfigure(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.svc.Reconfigure(req.Agent, req.Model, req.Effort)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
+	var req compactRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	s.svc.Compact(req.Agent)
 	w.WriteHeader(http.StatusNoContent)
 }
 

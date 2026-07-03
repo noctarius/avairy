@@ -172,6 +172,13 @@ type ModelLister interface {
 	ListModels(ctx context.Context) ([]ModelInfo, error)
 }
 
+// Compactor is an optional Session capability: compact the session's context on demand (claude
+// /compact, codex thread/compact/start), so the operator can trim a bloated long-running session.
+// Families without a compaction lever (ACP) don't implement it.
+type Compactor interface {
+	Compact(ctx context.Context) error
+}
+
 // Reconfigurer is an optional Session capability: change the model and/or reasoning effort of a
 // running session in place (no respawn). Either argument may be "" to leave that field unchanged.
 // A session should implement it only for fields its family reports as ReconfigureLive; a change to

@@ -273,6 +273,15 @@ func parseModelList(raw json.RawMessage) []agent.ModelInfo {
 	return out
 }
 
+// Compact triggers codex's on-demand context compaction via thread/compact/start.
+func (s *session) Compact(ctx context.Context) error {
+	s.mu.Lock()
+	tid := s.threadID
+	s.mu.Unlock()
+	_, err := s.peer.Call(ctx, "thread/compact/start", map[string]any{"threadId": tid})
+	return err
+}
+
 func (s *session) Events() <-chan agent.Event { return s.events }
 
 func (s *session) Close() error {

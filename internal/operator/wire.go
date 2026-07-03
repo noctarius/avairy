@@ -29,6 +29,7 @@ const (
 	PathConsult     = "/operator/consult"     // POST: spawn an ephemeral consult agent (#24)
 	PathClose       = "/operator/close"       // POST: close an ephemeral consult agent (#24)
 	PathReconfigure = "/operator/reconfigure" // POST: change an agent's model/effort
+	PathCompact     = "/operator/compact"     // POST: compact an agent's context now
 )
 
 // readyEvent is the SSE event name core sends once the journal backfill is fully streamed, so the
@@ -112,6 +113,7 @@ type (
 		Model  string `json:"model,omitempty"`
 		Effort string `json:"effort,omitempty"`
 	}
+	compactRequest  struct{ Agent string }
 	consultRequest  struct{ Target, Family string }
 	consultResponse struct {
 		ID    string `json:"id"`
