@@ -41,6 +41,22 @@ func TestActionKey(t *testing.T) {
 	if ActionKey(raw) != ActionKey(trimmed) {
 		t.Fatalf("trimmed edit should key like the raw one: %q vs %q", ActionKey(trimmed), ActionKey(raw))
 	}
+	// Commands: two multi-line commands sharing the same first line (the truncated display) but
+	// different actual work must key DIFFERENTLY — else distinct `cd …\n<work>` invocations collapse
+	// into one loop signature (the false-positive seen live).
+	bash := func(cmd string) *ToolCall { return &ToolCall{Name: "Bash", Input: map[string]any{"command": cmd}} }
+	a := bash("cd /root/test-workspace\ncmake --build build --target foo")
+	b := bash("cd /root/test-workspace\n./run_tests.sh")
+	if ActionKey(a) == ActionKey(b) {
+		t.Fatalf("distinct commands sharing a first line must key differently, both = %q", ActionKey(a))
+	}
+	if ActionKey(a) != ActionKey(bash("cd /root/test-workspace\ncmake --build build --target foo")) {
+		t.Fatal("identical commands should key identically")
+	}
+	// And the command digest survives TrimInput (node path).
+	if ActionKey(a) != ActionKey(&ToolCall{Name: "Bash", Input: TrimInput(a.Input)}) {
+		t.Fatalf("trimmed command should key like the raw one: %q vs %q", ActionKey(&ToolCall{Name: "Bash", Input: TrimInput(a.Input)}), ActionKey(a))
+	}
 	// Reads at different offsets differ; same offset matches.
 	read := func(off int) *ToolCall {
 		return &ToolCall{Name: "Read", Input: map[string]any{"file_path": "f.go", "offset": off}}

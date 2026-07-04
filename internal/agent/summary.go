@@ -45,6 +45,11 @@ func ActionKey(tc *ToolCall) string {
 // digest is what lets distinct fileChanges key apart instead of all collapsing to "fileChange".
 var bodyKeys = []string{"content", "new_string", "old_string", "file_text", "patch", "edits", "changes"}
 
+// digestKeys are hashed into the loop signature (contentDigest). It's bodyKeys PLUS the command —
+// which TrimInput keeps for display but must still fold into the digest, so two multi-line commands
+// sharing a truncated first-line summary ("Bash: cd … ") don't collapse to one loop signature.
+var digestKeys = append(append([]string(nil), bodyKeys...), "command", "cmd")
+
 // contentDigest fingerprints an edit's change: the precomputed "_digest" TrimInput left behind (the
 // node path, where bodies were already stripped), else a hash of the raw body fields still present
 // (core-local agents journal untrimmed input). Same change → same digest.
@@ -55,10 +60,11 @@ func contentDigest(in map[string]any) string {
 	return bodyDigest(in)
 }
 
-// bodyDigest hashes the body fields in a fixed order (map iteration is random, so we can't range).
+// bodyDigest hashes the identifying fields in a fixed order (map iteration is random, so we can't
+// range) — the body/diff of an edit plus the full command, so distinct actions fingerprint apart.
 func bodyDigest(in map[string]any) string {
 	var b strings.Builder
-	for _, k := range bodyKeys {
+	for _, k := range digestKeys {
 		if v, ok := in[k]; ok {
 			fmt.Fprintf(&b, "%s=%v\x00", k, v)
 		}
