@@ -255,6 +255,14 @@ No git-as-bus; avairy owns propagation **and** conflict resolution.
     operator's machine and must never ship to nodes. A node agent requests a commit via MCP
     (`request_commit(paths, message)`) — gated (human/facilitator approval), executed
     core-side with signing — or the human commits via the TUI.
+- **Working discipline — synced tree is commit staging, not a scratchpad.** The synced
+  workspace is shared live across nodes, so building/testing/experimenting *in it* churns
+  every node's tree (and, before the content-aware resume fix, a stale joining workspace could
+  even revert others). Agents are instructed (the node role) to do all editing/building/testing
+  in a **disposable scratch worktree off the read-only mirror** and to write into the synced
+  workspace *only* the finished change they want committed, then `request_commit`. Scratch lives
+  under `<ws>/.avairy/scratch` (never synced). To build atop their own not-yet-committed change,
+  agents seed the worktree from the synced workspace instead of the mirror.
 - **Cross-OS normalization & bootstrap (defaults).** Text files normalized to LF in transit
   (restored per-node on checkout); mode/executable bits preserved; symlinks synced as links
   where supported; case-insensitive (macOS/Windows) collisions are **flagged, not silently

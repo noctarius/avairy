@@ -372,11 +372,15 @@ func refreshMirror(ctx context.Context, n *control.Node, mirrorDir string) {
 // for isolated bisect/build/repro without touching the synced workspace.
 func mirrorRole(ws, mirrorDir string) string {
 	scratch := filepath.Join(ws, ".avairy", "scratch")
-	return " For root-cause analysis you have a READ-ONLY git mirror of the repo at " + mirrorDir +
-		". To build/bisect a past commit on this machine, make a throwaway checkout: " +
-		"`git --git-dir=" + mirrorDir + " worktree add " + scratch + "/<name> <ref>`, build/test there, " +
-		"then `git --git-dir=" + mirrorDir + " worktree remove " + scratch + "/<name>`. Keep scratch checkouts under " +
-		scratch + " (NOT the synced workspace), and commit via request_commit — you cannot push the mirror."
+	return " WORKING DISCIPLINE — the synced workspace is a STAGING AREA for commits, shared live with " +
+		"other agents; do NOT build, run tests, or experiment in it (that churns everyone's tree). " +
+		"You have a READ-ONLY git mirror of the repo at " + mirrorDir + ". Do ALL editing, building, and " +
+		"testing in a throwaway worktree off it: `git --git-dir=" + mirrorDir + " worktree add " + scratch +
+		"/<name> <ref>` (ref defaults to canonical HEAD), iterate there, then `git --git-dir=" + mirrorDir +
+		" worktree remove " + scratch + "/<name>`. Keep every scratch checkout under " + scratch +
+		" (NEVER the synced tree). Only once a change is finished and tested, copy just that change into the " +
+		"synced workspace and call request_commit — you cannot push the mirror. (To build on your own not-yet-" +
+		"committed change, seed the worktree from the synced workspace instead of the mirror.)"
 }
 
 // nodeConsultRole is the persona for an operator-spawned ephemeral consult agent running ON a node
