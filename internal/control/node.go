@@ -352,15 +352,28 @@ func (n *Node) ResumeFromHub(dir string) error {
 	if err := n.post(PathPull, n.sess(), PullRequest{Base: map[string]uint64{}}, &resp); err != nil {
 		return err
 	}
+	// Normalized content of every local file (the same normalization sync uses), so we adopt a hub
+	// version ONLY when the local file is byte-identical to canonical. Adopting the version for a
+	// file whose content DIFFERS would make its push look like a clean edit-from-current — no version
+	// conflict — so a stale/divergent joining workspace would silently overwrite canonical and revert
+	// other nodes. Leaving it un-adopted makes SyncUp push from base 0, which the hub flags as a
+	// conflict that first-sync HOLDS for the operator's resync/resolve (#21).
+	changed, _, _, err := workspace.ScanChanges(dir, workspace.IgnoreFor(dir), workspace.Stamps{})
+	if err != nil {
+		return err
+	}
+	localContent := make(map[string][]byte, len(changed))
+	for _, c := range changed {
+		localContent[c.Path] = c.Content
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, f := range resp.Files {
 		if f.Deleted {
 			continue
 		}
-		full := filepath.Join(dir, filepath.FromSlash(f.Path))
-		if _, err := os.Stat(full); err == nil {
-			n.base[f.Path] = f.Version // adopt; don't write (SyncUp's push is idempotent for equal content)
+		if lc, ok := localContent[f.Path]; ok && bytes.Equal(lc, f.Content) {
+			n.base[f.Path] = f.Version // identical → adopt so the idempotent push doesn't phantom-conflict
 		}
 	}
 	return nil

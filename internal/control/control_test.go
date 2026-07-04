@@ -320,3 +320,43 @@ func TestClearSessionCommandDelivery(t *testing.T) {
 		t.Fatal("clear-session should deliver once")
 	}
 }
+
+// A node joining with a STALE/divergent local workspace must NOT push its local content up and
+// clobber canonical (that reverted other nodes' working trees, #desync). ResumeFromHub only adopts
+// the hub version when local content matches; a divergent file becomes a held startup conflict.
+func TestJoinWithStaleWorkspaceDoesNotClobberCanonical(t *testing.T) {
+	core, srv := newCoreServer(t)
+
+	// Node A publishes the canonical content.
+	dirA := t.TempDir()
+	writeFile(t, dirA, "f.go", "CANONICAL")
+	nodeA := NewNode(srv.URL, "a")
+	nodeA.Enroll(core.CurrentToken(), "linux", nil)
+	if _, err := nodeA.SyncUp(dirA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Node B joins with a DIFFERENT (stale) f.go already in its workspace.
+	dirB := t.TempDir()
+	writeFile(t, dirB, "f.go", "STALE-OLD")
+	nodeB := NewNode(srv.URL, "b")
+	nodeB.Enroll(core.CurrentToken(), "linux", nil)
+	if err := nodeB.ResumeFromHub(dirB); err != nil {
+		t.Fatal(err)
+	}
+	conflicts, err := nodeB.SyncUp(dirB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conflicts) != 1 || conflicts[0].Path != "f.go" {
+		t.Fatalf("stale f.go should be held as a startup conflict, got %+v", conflicts)
+	}
+
+	// Canonical must be untouched: node A pulling down still sees CANONICAL, not STALE-OLD.
+	if err := nodeA.SyncDown(dirA); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dirA, "f.go")); string(b) != "CANONICAL" {
+		t.Fatalf("canonical was clobbered by a joining node's stale file: %q", b)
+	}
+}
