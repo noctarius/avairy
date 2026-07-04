@@ -79,6 +79,10 @@ const (
 	// EventReconfigured: the node applied a model/effort change; Text carries "model/effort". Core
 	// journals it as a "reconfigured" system event. Distinct from any agent.EventType.
 	EventReconfigured = "reconfigured"
+	// EventInterrupted: an interruptible agent's turn was cancelled in-band by Stop (it stays awake,
+	// unlike a hard-stopped claude that sleeps). Core journals it as an "agent_interrupted" system
+	// event so Stop shows a confirmation instead of looking skipped for codex/copilot/grok.
+	EventInterrupted = "interrupted"
 )
 
 // AgentEventReport is a normalized agent stream event shipped to the core journal so a

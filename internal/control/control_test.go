@@ -360,3 +360,30 @@ func TestJoinWithStaleWorkspaceDoesNotClobberCanonical(t *testing.T) {
 		t.Fatalf("canonical was clobbered by a joining node's stale file: %q", b)
 	}
 }
+
+// An EventInterrupted report from a node is journaled as an "agent_interrupted" system event, so
+// Stop shows a confirmation for interruptible families (codex/copilot/grok) that don't sleep.
+func TestInterruptedEventJournaled(t *testing.T) {
+	j := journal.NewMemory()
+	c := NewCore(workspace.NewHub(), j)
+	srv := httptest.NewServer(c.Handler())
+	t.Cleanup(srv.Close)
+	n := NewNode(srv.URL, "codex")
+	if err := n.Enroll(c.CurrentToken(), "linux", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.PostEvents([]AgentEventReport{{AgentID: "codex", Type: EventInterrupted}}); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, rec := range j.Records() {
+		if rec.Kind == journal.KindSystem {
+			if d, ok := rec.Data.(map[string]any); ok && d["event"] == "agent_interrupted" && rec.Actor == "codex" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("EventInterrupted should journal an agent_interrupted system record; got %+v", j.Records())
+	}
+}

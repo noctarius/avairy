@@ -1257,6 +1257,9 @@ func (m *Model) applySystem(actor string, d map[string]any) {
 		if a := m.touchAgent(actor); a != nil && a.status == "sleeping" {
 			a.status = "idle" // real status follows on its next event
 		}
+	case "agent_interrupted":
+		// Stop cancelled an interruptible agent's turn in-band (stays awake, doesn't sleep).
+		m.addConversation(helpStyle.Render("✋ " + actor + " interrupted — turn cancelled"))
 	case "budget_exceeded":
 		scope, _ := d["scope"].(string)
 		spent, _ := d["spent"].(float64)

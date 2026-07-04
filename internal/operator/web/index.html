@@ -1472,6 +1472,10 @@
           case "agent_awake":
             if (agents.get(actor) === "sleeping") setStatus(actor, "idle");
             break;
+          case "agent_interrupted":
+            // Stop cancelled an interruptible agent's turn in-band (it stays awake, doesn't sleep).
+            rec._sys = `${actor} interrupted — turn cancelled`;
+            break;
           case "budget_exceeded": {
             const spent = (d.spent || 0).toFixed(2);
             if (d.scope === "agent" && d.agent) {

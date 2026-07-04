@@ -326,8 +326,18 @@ func (s *Supervisor) Run(ctx context.Context) {
 			if msg.Interrupt {
 				// Cancel the turn in-band; if the family can't (e.g. claude), hard-stop by closing
 				// the subprocess so Stop actually stops it. It respawns on the next directed message.
-				if sess != nil && sess.Interrupt(ctx) != nil {
-					sleep()
+				if sess == nil {
+					continue
+				}
+				s.mu.Lock()
+				w := s.working
+				s.mu.Unlock()
+				if sess.Interrupt(ctx) != nil {
+					sleep() // non-interruptible → hard-stop, shows "went to sleep"
+				} else if w {
+					// Interruptible + mid-turn: turn cancelled in-band, agent stays awake. Confirm it, else
+					// Stop looks skipped for families that don't sleep (codex, copilot/grok).
+					s.jrnl.Append(journal.KindSystem, s.id, map[string]any{"event": "agent_interrupted"})
 				}
 				continue
 			}

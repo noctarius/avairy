@@ -656,8 +656,18 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 							// Cancel the turn in-band; if the family can't (e.g. claude), hard-stop by
 							// closing the subprocess so Stop actually stops it. The next directed message
 							// respawns it (resuming the session for families that support --resume).
-							if sess != nil && sess.Interrupt(ctx) != nil {
-								sleep()
+							if sess == nil {
+								continue
+							}
+							mu.Lock()
+							w := working
+							mu.Unlock()
+							if sess.Interrupt(ctx) != nil {
+								sleep() // non-interruptible (claude) → hard-stop, shows "went to sleep"
+							} else if w {
+								// Interruptible + mid-turn: the turn was cancelled in-band and the agent stays
+								// awake. Confirm it, else Stop looks skipped for codex/copilot/grok (no sleep).
+								_ = n.PostEvents([]control.AgentEventReport{{AgentID: agentID, Type: control.EventInterrupted}})
 							}
 							continue
 						}

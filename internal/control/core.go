@@ -386,6 +386,10 @@ func (c *Core) handleEvents(nodeID string, w http.ResponseWriter, r *http.Reques
 			c.jrnl.Append(journal.KindSystem, e.AgentID, map[string]any{"event": "reconfigured", "detail": e.Text})
 			continue
 		}
+		if e.Type == EventInterrupted {
+			c.jrnl.Append(journal.KindSystem, e.AgentID, map[string]any{"event": "agent_interrupted"})
+			continue
+		}
 		ev := agent.Event{Type: agent.EventType(e.Type), Text: e.Text}
 		if e.Tool != "" {
 			ev.Tool = &agent.ToolCall{Name: e.Tool, Input: e.ToolInput}
