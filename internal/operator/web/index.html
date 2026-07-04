@@ -1150,8 +1150,8 @@
           if (b) b.remove();
         }
       }
-      // addReactionBar (render-time) attaches the 👍/👎/❌ bar to a rendered message element.
-      function addReactionBar(el, seq) {
+      // addReactionBar (render-time) attaches the 👍/👎/❌ + copy bar to a rendered message element.
+      function addReactionBar(el, seq, mdSrc) {
         const bar = document.createElement("div");
         bar.className = "react";
         const titles = {
@@ -1170,7 +1170,42 @@
           };
           bar.appendChild(btn);
         }
+        // Copy the raw markdown of this message to the clipboard — no journal side effect.
+        const copy = document.createElement("button");
+        copy.type = "button";
+        copy.textContent = "📋";
+        copy.title = "copy this message's markdown";
+        copy.onclick = () => copyMarkdown(copy, mdSrc || "");
+        bar.appendChild(copy);
         el.appendChild(bar);
+      }
+      // copyMarkdown writes text to the clipboard and flashes a ✓ on the button. Falls back to a hidden
+      // textarea + execCommand when the async Clipboard API is unavailable (non-secure context).
+      function copyMarkdown(btn, text) {
+        const done = (ok) => {
+          btn.textContent = ok ? "✓" : "✗";
+          setTimeout(() => (btn.textContent = "📋"), 900);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => done(true), () => done(legacyCopy(text)));
+        } else {
+          done(legacyCopy(text));
+        }
+      }
+      function legacyCopy(text) {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand("copy");
+          document.body.removeChild(ta);
+          return ok;
+        } catch (e) {
+          return false;
+        }
       }
       // Diff viewing (#7): a scrollable modal shared by edit approvals ("Show Diff") and any edit in
       // the transcript (a "diff" link on the bubble).
@@ -1316,7 +1351,8 @@
         const d = rec.data || {};
         let built = null,
           agent = null,
-          reactable = false;
+          reactable = false,
+          mdSrc = ""; // raw markdown source of the bubble, for the copy button
         switch (rec.kind) {
           case "message":
             if (d.Interrupt || d.NoWake) return null; // NoWake = context-only delivery, not a bubble
@@ -1324,6 +1360,7 @@
             if (d.From && d.From !== "human" && d.From !== "facilitator") {
               agent = d.From;
               reactable = true;
+              mdSrc = d.Body || "";
             }
             break;
           case "agent_event":
@@ -1331,6 +1368,7 @@
               built = buildBubble(rec.actor, null, d.Text, "", true);
               agent = rec.actor;
               reactable = true;
+              mdSrc = d.Text || "";
             } else if (d.Type === "reasoning") {
               const t = (d.Text || "").trim();
               if (!t) return null;
@@ -1358,7 +1396,7 @@
         const m = built.msg;
         if (m && rec.seq != null) {
           m.dataset.seq = rec.seq;
-          if (reactable && reactableSeqs.has(rec.seq)) addReactionBar(m, rec.seq);
+          if (reactable && reactableSeqs.has(rec.seq)) addReactionBar(m, rec.seq, mdSrc);
           const bk = badges.get(rec.seq);
           if (bk) {
             const badge = document.createElement("span");
