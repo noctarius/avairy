@@ -190,7 +190,9 @@ func (f *Facilitator) detect(rec journal.Record) (Trigger, bool) {
 			return Trigger{}, false
 		}
 		if sig := signature(ev); sig != "" {
-			return f.trackLoop(rec.Actor, sig, mutatesFiles(ev.Tool))
+			// A back-to-back repeat of an edit (building up a change) or a read (polling) is progress,
+			// not a loop — collapse it. Genuine oscillation/circling is still caught.
+			return f.trackLoop(rec.Actor, sig, mutatesFiles(ev.Tool) || readOnly(ev.Tool))
 		}
 	}
 	return Trigger{}, false
@@ -205,15 +207,15 @@ const loopMaxPeriod = 4
 // (ping-ponging between two fixes). Interleaved reasoning is already filtered out (signature
 // only tracks tool actions), so retries with thinking in between still register. Resets on a
 // hit to avoid re-firing on the same loop.
-func (f *Facilitator) trackLoop(agentID, sig string, mutating bool) (Trigger, bool) {
+func (f *Facilitator) trackLoop(agentID, sig string, repeatable bool) (Trigger, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	old := f.recent[agentID]
-	// A file-mutating action repeated back-to-back (e.g. several Edits to the same file) is building
-	// up a change, not looping — and the signature can't see the differing content, so the edits look
-	// identical. Treat it as progress: don't grow the window with the duplicate, and clear the
-	// circling counter. Interleaved repeats (edit↔test oscillation) are untouched and still detected.
-	if mutating && len(old) > 0 && old[len(old)-1] == sig {
+	// A "repeatable" action repeated back-to-back — an Edit building up a change, or a Read polling a
+	// file — is progress, not looping, and the signature can't see the differing/changing content, so
+	// they look identical. Treat it as progress: don't grow the window with the duplicate, and clear
+	// the circling counter. Interleaved repeats (edit↔test, read↔work oscillation) still register.
+	if repeatable && len(old) > 0 && old[len(old)-1] == sig {
 		f.stale[agentID] = 0
 		return Trigger{}, false
 	}
@@ -344,4 +346,19 @@ var fileMutators = map[string]bool{
 
 func mutatesFiles(tc *agent.ToolCall) bool {
 	return tc != nil && fileMutators[tc.Name]
+}
+
+// readTools are read-only inspections. Re-doing one back-to-back is polling/re-checking (e.g.
+// re-reading a build-output file while waiting for it to finish), not the stuck repetition the loop
+// detector hunts — and the signature can't see the file's changing content anyway. So a repeated
+// read is collapsed like a repeated edit (progress, not looping); read↔work oscillation still fires.
+var readTools = map[string]bool{
+	"Read": true, "Grep": true, "Glob": true, "LS": true, "NotebookRead": true,
+	// avairy MCP read-only tools — polling the bus/board/blackboard is not a loop either.
+	"read_inbox": true, "list_agents": true, "list_tasks": true, "list_conflicts": true,
+	"read_notes": true, "git_history": true,
+}
+
+func readOnly(tc *agent.ToolCall) bool {
+	return tc != nil && readTools[tc.Name]
 }

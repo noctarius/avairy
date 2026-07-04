@@ -226,9 +226,9 @@ func TestLoop_CodexFileChangesAreNotALoop(t *testing.T) {
 }
 
 // Edit ↔ read ↔ edit on one file, where each edit changes *different* content, is iteration — not a
-// loop. The signature must fold in the edit's content (and a read's offset) so it isn't seen as an
-// A↔B cycle. But re-reading the exact same spot over and over, or re-applying the identical edit
-// against a failing build, still is a loop.
+// loop. The signature folds in the edit's content (and a read's offset) so it isn't seen as an A↔B
+// cycle. Re-applying the identical edit against a failing build still is a loop; re-reading a file
+// (polling) is NOT (see below).
 func TestLoop_ContentAwareEditReadIsNotALoop(t *testing.T) {
 	f := "CMakeLists.txt"
 	edit := func(oldS, newS string) agent.Event {
@@ -243,14 +243,31 @@ func TestLoop_ContentAwareEditReadIsNotALoop(t *testing.T) {
 	if n := loopFires([]agent.Event{edit("a", "A"), read(0), edit("b", "B"), read(0), edit("c", "C"), read(0)}); n != 0 {
 		t.Fatalf("distinct edits interleaved with reads should not be a loop, fired %d", n)
 	}
-	// re-reading the identical span repeatedly is genuinely stuck.
-	if n := loopFires([]agent.Event{read(0), read(0), read(0)}); n != 1 {
-		t.Fatalf("re-reading the same offset should be a loop, fired %d", n)
+	// re-reading the same file repeatedly is polling (e.g. waiting for a build-output file), NOT a
+	// loop — reads are read-only and the content changes underneath.
+	if n := loopFires([]agent.Event{read(0), read(0), read(0), read(0)}); n != 0 {
+		t.Fatalf("re-reading a file (polling) must not trip the loop detector, fired %d", n)
 	}
 	// the same edit re-applied against a failing build is still a loop.
 	same, build := edit("x", "X"), toolEv("cmake --build build")
 	if n := loopFires([]agent.Event{same, build, same, build, same, build}); n != 1 {
 		t.Fatalf("identical edit↔build oscillation should still be a loop, fired %d", n)
+	}
+}
+
+// The reported false positive: an agent polling a build-output file (repeated whole-file reads,
+// interspersed with reasoning) is waiting, not stuck — the facilitator must NOT nudge it. But a
+// read that oscillates with real work (read↔build↔read↔build making no progress) still is a loop.
+func TestLoop_PollingReadsAreNotALoop(t *testing.T) {
+	poll := agent.Event{Type: agent.EventToolUse, Tool: &agent.ToolCall{Name: "Read",
+		Input: map[string]any{"file_path": "/tmp/task/build.output"}}} // whole-file, no offset
+	if n := loopFires([]agent.Event{poll, poll, poll, poll, poll}); n != 0 {
+		t.Fatalf("polling a build-output file must not fire; fired %d", n)
+	}
+	// read↔build oscillation with no progress is still a genuine loop.
+	build := toolEv("cmake --build build")
+	if n := loopFires([]agent.Event{poll, build, poll, build, poll, build}); n != 1 {
+		t.Fatalf("read↔build oscillation should still be a loop; fired %d", n)
 	}
 }
 
