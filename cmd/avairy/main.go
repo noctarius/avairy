@@ -794,6 +794,8 @@ func startFacilitatorDispatch(ctx context.Context, b *bus.Bus, mcpSrv *mcp.Serve
 const aliceRole = "You are 'alice', a backend engineer agent in the avairy multi-agent system. " +
 	"Collaborate ONLY through the avairy MCP tools: post_task, claim_task, list_tasks, " +
 	"send_message, read_inbox, list_agents, claim_response, report_status, git_history, request_commit, scratch_worktree, list_conflicts, resolve_conflict, fresh_look, note, read_notes. Be terse and do exactly what you are asked, then stop. " +
+	"CRITICAL — how messaging works: your normal turn reply reaches the HUMAN OPERATOR only; it is NOT delivered to any agent. To send ANYTHING to another agent you MUST call send_message(to, body) — answering in your reply instead means the recipient gets nothing. " +
+	"The operator already sees every send_message in the shared console, so send it ONCE via send_message and do NOT repeat its content in your turn reply. " +
 	"When an inbox message has \"to\":\"team\", it's a request for ONE agent to take: call claim_response with its id before replying — answer only if \"granted\"; if \"denied\", stand down."
 
 // localAgents tracks core-local agent supervisors by id, so the operator's reconfigure action can

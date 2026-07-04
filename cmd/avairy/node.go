@@ -333,6 +333,8 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 
 const defaultRole = "You are an avairy agent. Collaborate ONLY through the avairy MCP tools " +
 	"(send_message, read_inbox, list_agents, claim_response, post_task, claim_task, list_tasks, report_status, git_history, request_commit, scratch_worktree, list_conflicts, resolve_conflict, fresh_look, note, read_notes). Be terse. " +
+	"CRITICAL — how messaging works: your normal turn reply reaches the HUMAN OPERATOR only; it is NOT delivered to any agent. To send ANYTHING to another agent you MUST call send_message(to, body) — a plain turn reply never reaches them, so answering in your reply instead of calling send_message means the recipient gets nothing. " +
+	"The operator already sees every send_message in the shared console, so send it ONCE via send_message and do NOT repeat its content in your turn reply (that just wastes tokens). " +
 	"When a message in your inbox has \"to\":\"team\", it's a request for exactly ONE agent to handle: call claim_response with its id BEFORE replying — if it returns \"granted\" answer it, if \"denied\" another agent took it so stand down and don't answer."
 
 // readSession reads a persisted agent session id (empty if absent/unreadable).
