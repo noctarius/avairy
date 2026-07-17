@@ -115,6 +115,29 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
+// HeadSeq returns the highest record seq stored in dir's segments (0 if none) without loading full
+// history: the hot file's last seq, or — if the hot file is absent/empty — the newest sealed
+// segment's Last (from its name).
+func HeadSeq(dir string) (uint64, error) {
+	segs, err := ListSegments(dir)
+	if err != nil {
+		return 0, err
+	}
+	if len(segs) == 0 {
+		return 0, nil
+	}
+	last := segs[len(segs)-1]
+	if last.Sealed {
+		return last.Last, nil
+	}
+	var maxSeq uint64
+	err = scanSegmentFile(last.Path, false, &maxSeq, func(PersistedRecord) error { return nil })
+	if maxSeq == 0 && len(segs) >= 2 {
+		return segs[len(segs)-2].Last, nil // hot file empty → fall back to the last sealed range
+	}
+	return maxSeq, err
+}
+
 // ScanSegments streams every persisted record in dir, in seq order across all segments, invoking fn
 // for each. Records whose seq is not strictly greater than the highest already seen are skipped, so
 // benign duplication from a crash mid-rotate never double-counts. fn returning an error stops the
@@ -177,12 +200,34 @@ func scanSegmentFile(path string, gz bool, maxSeq *uint64, fn func(PersistedReco
 // the hot file), deduplicated by seq. Convenience wrapper over ScanSegments for callers that want
 // the whole history at once; streaming consumers should use ScanSegments.
 func ReadSegments(dir string) ([]PersistedRecord, error) {
+	return ReadSegmentsSince(dir, 0)
+}
+
+// ReadSegmentsSince reads dir's journal records with Seq > since into a slice, in seq order. Sealed
+// segments whose whole range is at or below since are skipped without opening (their seq range is in
+// the file name), so resuming from a recent snapshot reads only the tail — not the cold archives.
+func ReadSegmentsSince(dir string, since uint64) ([]PersistedRecord, error) {
+	segs, err := ListSegments(dir)
+	if err != nil {
+		return nil, err
+	}
 	var out []PersistedRecord
-	err := ScanSegments(dir, func(pr PersistedRecord) error {
-		out = append(out, pr)
-		return nil
-	})
-	return out, err
+	var maxSeq uint64
+	for _, seg := range segs {
+		if seg.Sealed && seg.Last != 0 && seg.Last <= since {
+			continue // entire archive predates the cutoff — skip without decompressing
+		}
+		err := scanSegmentFile(seg.Path, seg.GZ, &maxSeq, func(pr PersistedRecord) error {
+			if pr.Seq > since {
+				out = append(out, pr)
+			}
+			return nil
+		})
+		if err != nil {
+			return out, err
+		}
+	}
+	return out, nil
 }
 
 // compressSealed gzip-compresses an already-sealed plain segment (plainPath, e.g. the renamed

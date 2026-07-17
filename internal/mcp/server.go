@@ -104,6 +104,9 @@ func NewServer(b *bus.Bus, bd *board.Board, j journal.Log) *Server {
 // startup, and for fresh_look to curate context from).
 func (s *Server) Blackboard() *board.Blackboard { return s.blackboard }
 
+// Board returns the task board (for snapshotting the materialized views on a timer / at shutdown).
+func (s *Server) Board() *board.Board { return s.board }
+
 func (s *Server) registerTools() {
 	s.registerSendMessage()
 	s.registerReadInbox()

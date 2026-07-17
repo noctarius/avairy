@@ -46,6 +46,9 @@ type Log interface {
 	// everything after seq (false if older records have been evicted from the in-memory window, so
 	// the caller must backfill the gap from durable storage).
 	RecordsSince(seq uint64) (recs []Record, complete bool)
+	// Head returns the highest seq assigned so far (0 if empty) — the point a snapshot taken now
+	// would resume replay from.
+	Head() uint64
 	// Subscribe returns a channel of records appended after the call, plus a cancel func.
 	Subscribe() (<-chan Record, func())
 }
@@ -127,6 +130,13 @@ func (m *Memory) Records() []Record {
 	out := make([]Record, len(m.records))
 	copy(out, m.records)
 	return out
+}
+
+// Head returns the highest seq assigned so far (0 if the log is empty).
+func (m *Memory) Head() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.seq
 }
 
 // RecordsSince returns the retained records with Seq > seq. complete reports whether the ring still

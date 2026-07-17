@@ -157,23 +157,46 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	// project repo (even without --tls-auto, which is what also calls this via EnsureCA).
 	_ = control.EnsureStateDir(".avairy")
 
-	// Durable, append-only journal (DESIGN.md §10) under .avairy/; falls back to memory-only.
-	// On restart, replay the persisted log so both the board and the TUI history resume.
+	// Durable, segmented, append-only journal (DESIGN.md §10) under .avairy/; falls back to
+	// memory-only. The in-memory log is a bounded ring — full history lives in the on-disk segments.
 	journalPath := filepath.Join(".avairy", "journal.jsonl")
-	persisted, _ := journal.ReadSegments(filepath.Dir(journalPath)) // prior history across all segments (nil on first run)
-	const journalRingCapacity = 20000                               // live in-memory tail; older history is read from segments on demand
+	snapshotPath := filepath.Join(".avairy", "snapshot.json")
+	stateDir := filepath.Dir(journalPath)
+	const journalRingCapacity = 20000 // live in-memory tail; older history is read from segments on demand
+
 	var jrnl journal.Log = journal.NewMemory()
-	if jf, err := journal.OpenFile(journalPath); err == nil {
-		jf.Memory.SetCapacity(journalRingCapacity)  // bound RAM: keep only the recent tail live (full history is on disk)
-		jf.Memory.Restore(decodeRecords(persisted)) // seed the ring with that tail for the TUI/console backfill
-		jrnl = jf
-		defer jf.Close()
+	var jf *journal.File
+	if f, err := journal.OpenFile(journalPath); err == nil {
+		f.Memory.SetCapacity(journalRingCapacity) // bound RAM: keep only the recent tail live
+		jf = f
+		jrnl = f
+		defer f.Close()
 	}
 	b := bus.New(jrnl)
 	bd := board.New(jrnl)
-	bd.Restore(persisted) // rebuild the task board from the same history
 	mcpSrv := mcp.NewServer(b, bd, jrnl)
-	mcpSrv.Blackboard().Restore(persisted) // resume durable shared memory across restart (§4/§8)
+	bb := mcpSrv.Blackboard()
+
+	// Resume the materialized views from the last snapshot, then replay only the journal tail after
+	// it (DESIGN.md §10) rather than the whole history — this is what bounds restart cost. Replay is
+	// idempotent (last-write-wins), so when the snapshot is very recent we widen the tail back to
+	// ~ring capacity, which harmlessly re-applies a few records and refills the live in-memory tail
+	// for the TUI/console backfill.
+	resumeSeq, snapErr := board.LoadSnapshot(snapshotPath, bd, bb)
+	if snapErr != nil {
+		fmt.Fprintln(os.Stderr, "avairy: load snapshot (replaying full journal):", snapErr)
+		resumeSeq = 0
+	}
+	readFrom := resumeSeq
+	if head, _ := journal.HeadSeq(stateDir); head > journalRingCapacity && head-journalRingCapacity < readFrom {
+		readFrom = head - journalRingCapacity
+	}
+	tail, _ := journal.ReadSegmentsSince(stateDir, readFrom)
+	bd.Restore(tail) // rebuild the task board from the snapshot tail (§4)
+	bb.Restore(tail) // resume durable shared memory (§4/§8)
+	if jf != nil {
+		jf.Memory.Restore(decodeRecords(tail)) // seed the live ring from the tail
+	}
 	// fresh_look: any agent can request a clean-context second opinion (DESIGN.md §8).
 	mcpSrv.EnableFreshLook(makeFreshLook(*family, *model, bd, mcpSrv.Blackboard()))
 
@@ -404,6 +427,29 @@ func serveControlAPI(d controlDeps) func() {
 				if _, err := hub.SaveIfDirty(hubPath); err != nil {
 					fmt.Fprintln(os.Stderr, "avairy: persist hub:", err)
 				}
+			}
+		}
+	}()
+
+	// Snapshot the materialized views (task board + blackboard) with the journal seq they reflect,
+	// so a restart replays only the tail after the snapshot instead of the whole journal (DESIGN.md
+	// §10). Persisted on a timer and on clean shutdown.
+	snapshotPath := filepath.Join(".avairy", "snapshot.json")
+	saveSnapshot := func() {
+		if err := board.SaveSnapshot(snapshotPath, jrnl.Head(), mcpSrv.Board(), mcpSrv.Blackboard()); err != nil {
+			fmt.Fprintln(os.Stderr, "avairy: persist snapshot:", err)
+		}
+	}
+	cleanups = append(cleanups, saveSnapshot)
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				saveSnapshot()
 			}
 		}
 	}()

@@ -93,6 +93,44 @@ func (b *Board) Restore(records []journal.PersistedRecord) {
 	}
 }
 
+// boardSnapshot is the board's serializable state (its tasks + id counter) for the periodic
+// snapshot that lets a restart skip replaying the whole journal.
+type boardSnapshot struct {
+	Seq   uint64 `json:"seq"`
+	Tasks []Task `json:"tasks"`
+}
+
+// Snapshot returns the board's current state as JSON.
+func (b *Board) Snapshot() ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	snap := boardSnapshot{Seq: b.seq, Tasks: make([]Task, 0, len(b.tasks))}
+	for _, t := range b.tasks {
+		snap.Tasks = append(snap.Tasks, t.clone())
+	}
+	sort.Slice(snap.Tasks, func(i, j int) bool { return snap.Tasks[i].ID < snap.Tasks[j].ID })
+	return json.Marshal(snap)
+}
+
+// LoadSnapshot restores board state from a Snapshot blob. Records replayed afterward (the tail past
+// the snapshot's seq) overwrite by last-write-wins, so a wider-than-necessary replay is harmless.
+func (b *Board) LoadSnapshot(data []byte) error {
+	var snap boardSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range snap.Tasks {
+		t := snap.Tasks[i]
+		b.tasks[t.ID] = &t
+	}
+	if snap.Seq > b.seq {
+		b.seq = snap.Seq
+	}
+	return nil
+}
+
 // taskSeq parses the numeric counter from a "t<N>" task id (0 if malformed).
 func taskSeq(id string) uint64 {
 	n, _ := strconv.ParseUint(strings.TrimPrefix(id, "t"), 10, 64)

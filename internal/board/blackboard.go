@@ -58,6 +58,36 @@ func (bb *Blackboard) Read(prefix string) []Note {
 	return out
 }
 
+// Snapshot returns the blackboard's current notes as JSON, for the periodic state snapshot.
+func (bb *Blackboard) Snapshot() ([]byte, error) {
+	bb.mu.Lock()
+	defer bb.mu.Unlock()
+	notes := make([]Note, 0, len(bb.notes))
+	for _, n := range bb.notes {
+		notes = append(notes, *n)
+	}
+	sort.Slice(notes, func(i, j int) bool { return notes[i].Key < notes[j].Key })
+	return json.Marshal(notes)
+}
+
+// LoadSnapshot restores blackboard notes from a Snapshot blob. Notes replayed afterward (the tail
+// past the snapshot's seq) overwrite by last-write-wins, so a wider replay is harmless.
+func (bb *Blackboard) LoadSnapshot(data []byte) error {
+	var notes []Note
+	if err := json.Unmarshal(data, &notes); err != nil {
+		return err
+	}
+	bb.mu.Lock()
+	defer bb.mu.Unlock()
+	for i := range notes {
+		n := notes[i]
+		if n.Key != "" {
+			bb.notes[n.Key] = &n
+		}
+	}
+	return nil
+}
+
 // Restore rebuilds the blackboard from a persisted journal (last write per key wins). Does not
 // re-journal. Call once on startup.
 func (bb *Blackboard) Restore(records []journal.PersistedRecord) {
