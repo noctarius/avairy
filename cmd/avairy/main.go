@@ -161,9 +161,11 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	// On restart, replay the persisted log so both the board and the TUI history resume.
 	journalPath := filepath.Join(".avairy", "journal.jsonl")
 	persisted, _ := journal.ReadSegments(filepath.Dir(journalPath)) // prior history across all segments (nil on first run)
+	const journalRingCapacity = 20000                               // live in-memory tail; older history is read from segments on demand
 	var jrnl journal.Log = journal.NewMemory()
 	if jf, err := journal.OpenFile(journalPath); err == nil {
-		jf.Memory.Restore(decodeRecords(persisted)) // seed in-memory history for the TUI's backfill
+		jf.Memory.SetCapacity(journalRingCapacity)  // bound RAM: keep only the recent tail live (full history is on disk)
+		jf.Memory.Restore(decodeRecords(persisted)) // seed the ring with that tail for the TUI/console backfill
 		jrnl = jf
 		defer jf.Close()
 	}

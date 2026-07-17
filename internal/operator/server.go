@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"avairy/internal/control"
@@ -92,9 +93,14 @@ func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// handleStream replays the journal then streams new records as SSE. It subscribes BEFORE snapshotting
-// so nothing appended in between is lost; the small backfill/live overlap is deduped by the client
-// on the records' original Seq.
+// handleStream replays the journal backfill then streams new records as SSE. It subscribes BEFORE
+// snapshotting so nothing appended in between is lost; the small backfill/live overlap is deduped by
+// the client on the records' original Seq.
+//
+// A reconnecting client passes its last-seen seq (the SSE Last-Event-ID header, which the browser
+// resends automatically, or ?since=), so we replay only records after it instead of the whole tail.
+// The backfill is served from the in-memory ring; if the client is further behind than the ring
+// retains, we send a "gap" event so it can fetch the older span from durable storage.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -105,9 +111,21 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
+	since := streamSince(r)
 	sub, cancel := s.svc.Journal.Subscribe()
 	defer cancel()
-	for _, rec := range s.svc.Journal.Records() {
+
+	backfill, complete := s.svc.Journal.RecordsSince(since)
+	if !complete {
+		// The client is behind the retained window; tell it the oldest seq we can still stream so it
+		// backfills (since, gapUntil) from the paged-history endpoint before trusting the live tail.
+		gapUntil := uint64(0)
+		if len(backfill) > 0 {
+			gapUntil = backfill[0].Seq
+		}
+		writeRaw(w, "event: gap\ndata: "+strconv.FormatUint(gapUntil, 10)+"\n\n")
+	}
+	for _, rec := range backfill {
 		writeRecord(w, rec)
 	}
 	writeRaw(w, "event: "+readyEvent+"\ndata: {}\n\n")
@@ -127,12 +145,24 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// streamSince reads the client's last-seen seq from the SSE Last-Event-ID header (resent by the
+// browser on reconnect) or a ?since= query param. 0 (a fresh connect) replays the whole ring tail.
+func streamSince(r *http.Request) uint64 {
+	raw := r.Header.Get("Last-Event-ID")
+	if raw == "" {
+		raw = r.URL.Query().Get("since")
+	}
+	seq, _ := strconv.ParseUint(raw, 10, 64)
+	return seq
+}
+
 func writeRecord(w http.ResponseWriter, rec journal.Record) {
 	b, err := json.Marshal(encodeRecord(rec))
 	if err != nil {
 		return
 	}
-	writeRaw(w, "data: "+string(b)+"\n\n")
+	// The id: line makes the browser resend this seq as Last-Event-ID after a dropped connection.
+	writeRaw(w, "id: "+strconv.FormatUint(rec.Seq, 10)+"\ndata: "+string(b)+"\n\n")
 }
 
 func writeRaw(w http.ResponseWriter, s string) { _, _ = w.Write([]byte(s)) }

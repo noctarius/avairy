@@ -8,6 +8,7 @@
 package journal
 
 import (
+	"sort"
 	"sync"
 	"time"
 )
@@ -38,24 +39,49 @@ type Record struct {
 type Log interface {
 	// Append records an entry and returns it (with Seq/Time assigned).
 	Append(kind Kind, actor string, data any) Record
-	// Records returns a snapshot of all entries so far, in order.
+	// Records returns a snapshot of the retained entries, in order. When the log is bounded (see
+	// SetCapacity) this is the recent tail, not all of history.
 	Records() []Record
+	// RecordsSince returns the retained records with Seq > seq, and whether the log still holds
+	// everything after seq (false if older records have been evicted from the in-memory window, so
+	// the caller must backfill the gap from durable storage).
+	RecordsSince(seq uint64) (recs []Record, complete bool)
 	// Subscribe returns a channel of records appended after the call, plus a cancel func.
 	Subscribe() (<-chan Record, func())
 }
 
-// Memory is an in-memory Log.
+// Memory is an in-memory Log. With a capacity set it keeps only the most recent N records (a ring),
+// bounding RAM regardless of how large the durable journal grows; full history lives on disk in the
+// segments and is read back with ScanSegments.
 type Memory struct {
-	mu      sync.Mutex
-	seq     uint64
-	records []Record
-	subs    map[int]chan Record
-	nextSub int
+	mu       sync.Mutex
+	seq      uint64
+	records  []Record
+	capacity int // 0 = unbounded; >0 keeps the last N records
+	subs     map[int]chan Record
+	nextSub  int
 }
 
-// NewMemory returns an empty in-memory log.
+// NewMemory returns an empty, unbounded in-memory log.
 func NewMemory() *Memory {
 	return &Memory{subs: make(map[int]chan Record)}
+}
+
+// SetCapacity bounds the log to the most recent n records (0 = unbounded), trimming immediately if
+// already over. The daemon sets this so a long-lived process never holds the whole journal in RAM.
+func (m *Memory) SetCapacity(n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.capacity = n
+	m.trimLocked()
+}
+
+// trimLocked drops oldest records until the ring is within capacity. Called with m.mu held. Records
+// are contiguous in seq, so dropping from the front keeps the newest window.
+func (m *Memory) trimLocked() {
+	if m.capacity > 0 && len(m.records) > m.capacity {
+		m.records = m.records[len(m.records)-m.capacity:]
+	}
 }
 
 func (m *Memory) Append(kind Kind, actor string, data any) Record {
@@ -63,6 +89,7 @@ func (m *Memory) Append(kind Kind, actor string, data any) Record {
 	m.seq++
 	rec := Record{Seq: m.seq, Time: time.Now(), Kind: kind, Actor: actor, Data: data}
 	m.records = append(m.records, rec)
+	m.trimLocked()
 	subs := make([]chan Record, 0, len(m.subs))
 	for _, ch := range m.subs {
 		subs = append(subs, ch)
@@ -91,6 +118,7 @@ func (m *Memory) Restore(records []Record) {
 			m.seq = r.Seq
 		}
 	}
+	m.trimLocked() // a bounded log keeps only the recent tail; full history stays on disk
 }
 
 func (m *Memory) Records() []Record {
@@ -99,6 +127,19 @@ func (m *Memory) Records() []Record {
 	out := make([]Record, len(m.records))
 	copy(out, m.records)
 	return out
+}
+
+// RecordsSince returns the retained records with Seq > seq. complete reports whether the ring still
+// holds the record immediately after seq — false means older records were evicted and the caller
+// must backfill (seq, oldestRetained) from durable storage before these.
+func (m *Memory) RecordsSince(seq uint64) (recs []Record, complete bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	complete = len(m.records) == 0 || m.records[0].Seq <= seq+1
+	i := sort.Search(len(m.records), func(i int) bool { return m.records[i].Seq > seq })
+	out := make([]Record, len(m.records)-i)
+	copy(out, m.records[i:])
+	return out, complete
 }
 
 func (m *Memory) Subscribe() (<-chan Record, func()) {
