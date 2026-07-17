@@ -160,7 +160,7 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	// Durable, append-only journal (DESIGN.md §10) under .avairy/; falls back to memory-only.
 	// On restart, replay the persisted log so both the board and the TUI history resume.
 	journalPath := filepath.Join(".avairy", "journal.jsonl")
-	persisted, _ := journal.ReadFile(journalPath) // prior history (nil on first run)
+	persisted, _ := journal.ReadSegments(filepath.Dir(journalPath)) // prior history across all segments (nil on first run)
 	var jrnl journal.Log = journal.NewMemory()
 	if jf, err := journal.OpenFile(journalPath); err == nil {
 		jf.Memory.Restore(decodeRecords(persisted)) // seed in-memory history for the TUI's backfill
