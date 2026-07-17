@@ -203,15 +203,15 @@ func ReadSegments(dir string) ([]PersistedRecord, error) {
 	return ReadSegmentsSince(dir, 0)
 }
 
-// ReadSegmentsSince reads dir's journal records with Seq > since into a slice, in seq order. Sealed
-// segments whose whole range is at or below since are skipped without opening (their seq range is in
-// the file name), so resuming from a recent snapshot reads only the tail — not the cold archives.
-func ReadSegmentsSince(dir string, since uint64) ([]PersistedRecord, error) {
+// ScanSegmentsSince streams dir's journal records with Seq > since, in seq order, invoking fn for
+// each. Sealed segments whose whole range is at or below since are skipped without opening (their
+// seq range is in the file name), so resuming from a recent point reads only the tail — not the cold
+// archives.
+func ScanSegmentsSince(dir string, since uint64, fn func(PersistedRecord) error) error {
 	segs, err := ListSegments(dir)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var out []PersistedRecord
 	var maxSeq uint64
 	for _, seg := range segs {
 		if seg.Sealed && seg.Last != 0 && seg.Last <= since {
@@ -219,15 +219,25 @@ func ReadSegmentsSince(dir string, since uint64) ([]PersistedRecord, error) {
 		}
 		err := scanSegmentFile(seg.Path, seg.GZ, &maxSeq, func(pr PersistedRecord) error {
 			if pr.Seq > since {
-				out = append(out, pr)
+				return fn(pr)
 			}
 			return nil
 		})
 		if err != nil {
-			return out, err
+			return err
 		}
 	}
-	return out, nil
+	return nil
+}
+
+// ReadSegmentsSince reads dir's journal records with Seq > since into a slice, in seq order.
+func ReadSegmentsSince(dir string, since uint64) ([]PersistedRecord, error) {
+	var out []PersistedRecord
+	err := ScanSegmentsSince(dir, since, func(pr PersistedRecord) error {
+		out = append(out, pr)
+		return nil
+	})
+	return out, err
 }
 
 // compressSealed gzip-compresses an already-sealed plain segment (plainPath, e.g. the renamed

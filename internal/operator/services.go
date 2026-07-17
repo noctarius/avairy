@@ -8,6 +8,7 @@ import (
 	"avairy/internal/board"
 	"avairy/internal/bus"
 	"avairy/internal/control"
+	"avairy/internal/index"
 	"avairy/internal/journal"
 	"avairy/internal/tui"
 )
@@ -16,16 +17,19 @@ import (
 // drives. One value yields both the in-process TUI deps (Deps) and the remote HTTP API (NewServer),
 // so the action logic — injection, approvals, conflict delegation, commits — lives in one place.
 type Services struct {
-	Journal   journal.Log
-	Roster    func() []string
-	Tasks     func() []board.Task
-	Notes     func() []board.Note // blackboard read view (#27); nil → empty
-	Approvals *control.Approvals
-	Conflicts *control.Conflicts
-	Bus       *bus.Bus
-	Commit    func(string) (string, error) // nil when core has no git repo
-	Control   func() *ControlState         // nil when not serving the control API
-	NewToken  func() string                // rotate the enrollment token; nil when no control API
+	Journal journal.Log
+	// JournalIndex is the queryable SQLite projection for history search / cold-archive lookup. nil
+	// when the index failed to open (search disabled; the journal itself is unaffected).
+	JournalIndex *index.Index
+	Roster       func() []string
+	Tasks        func() []board.Task
+	Notes        func() []board.Note // blackboard read view (#27); nil → empty
+	Approvals    *control.Approvals
+	Conflicts    *control.Conflicts
+	Bus          *bus.Bus
+	Commit       func(string) (string, error) // nil when core has no git repo
+	Control      func() *ControlState         // nil when not serving the control API
+	NewToken     func() string                // rotate the enrollment token; nil when no control API
 	// NodeDirective delivers the operator's verdict on a node's held startup conflict (#21) back to
 	// that node (resync/resolve). nil when there's no control API.
 	NodeDirective func(nodeID, decision string)

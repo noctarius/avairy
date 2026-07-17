@@ -31,6 +31,7 @@ const (
 	PathReconfigure = "/operator/reconfigure" // POST: change an agent's model/effort
 	PathCompact     = "/operator/compact"     // POST: compact an agent's context now
 	PathClear       = "/operator/clear"       // POST: discard an agent's session, respawn fresh
+	PathSearch      = "/operator/search"      // GET: full-text search over journal history (?q=&limit=)
 )
 
 // readyEvent is the SSE event name core sends once the journal backfill is fully streamed, so the

@@ -42,6 +42,7 @@ import (
 	"avairy/internal/facilitator"
 	"avairy/internal/gating"
 	"avairy/internal/git"
+	"avairy/internal/index"
 	"avairy/internal/journal"
 	"avairy/internal/mcp"
 	"avairy/internal/operator"
@@ -289,6 +290,17 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// Queryable SQLite projection of the journal (DESIGN.md §10): search over message/agent content
+	// and a seq→segment map for locating old records in the cold archive. Always-on but fail-soft —
+	// the JSONL segments remain the source of truth, so a DB failure just disables querying.
+	if ix, err := index.Open(filepath.Join(stateDir, "index.db")); err != nil {
+		fmt.Fprintln(os.Stderr, "avairy: open journal index (search disabled):", err)
+	} else {
+		svc.JournalIndex = ix
+		go ix.Run(ctx, stateDir, jrnl)
+		defer ix.Close()
+	}
 
 	// Operator-spawned ephemeral consult agents (#24): /consult opens a disposable agent on core,
 	// /close tears it down. Wired into the operator surface so the TUI and web both drive it.

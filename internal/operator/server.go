@@ -60,6 +60,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(PathToken, s.auth(s.handleToken))
 	mux.HandleFunc(PathConsult, s.auth(s.handleConsult))
 	mux.HandleFunc(PathClose, s.auth(s.handleClose))
+	mux.HandleFunc(PathSearch, s.auth(s.handleSearch))
 	return mux
 }
 
@@ -169,6 +170,24 @@ func writeRaw(w http.ResponseWriter, s string) { _, _ = w.Write([]byte(s)) }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.svc.state())
+}
+
+// handleSearch runs a full-text search over journal history via the SQLite projection, returning
+// matches (most recent first) each tagged with the segment file it lives in — so the console can
+// locate an old message even in a cold archive. 503 when the index is unavailable.
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	if s.svc.JournalIndex == nil {
+		http.Error(w, "search index unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	q := r.URL.Query().Get("q")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	hits, err := s.svc.JournalIndex.Search(q, limit)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, hits)
 }
 
 func (s *Server) handleInject(w http.ResponseWriter, r *http.Request) {

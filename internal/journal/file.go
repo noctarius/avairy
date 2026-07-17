@@ -81,6 +81,12 @@ func (f *File) initHotStats() error {
 		}
 		f.last = pr.Seq
 	}
+	// Continue seq from the hot file's last record, so appends after OpenFile don't restart at 1 and
+	// collide even if the caller never calls Restore. (Restore later bumps it to the tail's max, which
+	// is ≥ this, so the two are consistent.)
+	if f.last > f.Memory.seq {
+		f.Memory.seq = f.last
+	}
 	return sc.Err()
 }
 
