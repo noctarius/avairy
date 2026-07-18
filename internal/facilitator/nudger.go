@@ -2,6 +2,7 @@ package facilitator
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -50,7 +51,7 @@ func (RuleNudger) Decide(t Trigger, roster []Agent) []Nudge {
 // roster-driven — any declared cap (arch, qemu, gpu, docker, …), not just OS. Returns the peer id
 // and the matched caps (for the nudge), or "" if none stands out.
 func bestPeer(roster []Agent, blockedID, detail string) (string, map[string]string) {
-	d := strings.ToLower(detail)
+	d := scrubAgentIDs(strings.ToLower(detail), roster)
 	var blocked map[string]string
 	for _, a := range roster {
 		if a.ID == blockedID {
@@ -77,6 +78,25 @@ func bestPeer(roster []Agent, blockedID, detail string) (string, map[string]stri
 		}
 	}
 	return bestID, bestCaps
+}
+
+// scrubAgentIDs blanks out whole-word mentions of any roster agent's id in the (already lowercased)
+// blocker text. An agent naming a peer — "sent macos a scope decision", "asked windows to try" — is
+// coordination, not a claim that the task needs that peer's OS. Without this, an id that coincides
+// with a capability synonym (agent "macos" ↔ os=darwin's "macos" synonym) makes capMentioned
+// hallucinate a requirement and misroutes the "better positioned" nudge back at an agent that has
+// already handed off. Word boundaries keep a short id from eating a longer real term ("mac" in
+// "macos"). Ids are simple tokens; QuoteMeta guards any regex-special character regardless.
+func scrubAgentIDs(detail string, roster []Agent) string {
+	for _, a := range roster {
+		id := strings.ToLower(strings.TrimSpace(a.ID))
+		if id == "" {
+			continue
+		}
+		re := regexp.MustCompile(`\b` + regexp.QuoteMeta(id) + `\b`)
+		detail = re.ReplaceAllString(detail, " ")
+	}
+	return detail
 }
 
 // capMentioned reports whether lowercased blocker text refers to capability k=v — by the value,

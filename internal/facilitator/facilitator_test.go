@@ -46,6 +46,28 @@ func TestRuleNudger_MatchmakingBeyondOS(t *testing.T) {
 	}
 }
 
+// Regression: an agent naming a peer while coordinating ("Sent macos a scope decision") must not be
+// read as a capability requirement. Here linux (a kernel scheduler bug, nothing darwin-specific) had
+// already handed the decision to macos; the peer's id collides with os=darwin's "macos" synonym, so
+// the old matcher told linux "macos is better positioned (os=darwin) — hand off" — false and redundant.
+func TestRuleNudger_PeerNameIsNotACapabilitySignal(t *testing.T) {
+	roster := []Agent{
+		{ID: "linux", Caps: map[string]string{"os": "linux"}},
+		{ID: "macos", Caps: map[string]string{"os": "darwin"}},
+	}
+	detail := "SMP reap-vs-dispatch race; Panic 2 reproduced. Sent macos a scope decision (A/B/C). Awaiting direction."
+	got := RuleNudger{}.Decide(Trigger{Kind: TriggerBlocked, Agent: "linux", Detail: detail}, roster)
+	for _, n := range got {
+		if strings.Contains(n.Body, "better positioned") || strings.Contains(n.Body, "os=darwin") {
+			t.Fatalf("peer name must not trigger a capability match: %q", n.Body)
+		}
+	}
+	// It falls back to the generic "ask a peer" consult, not a bogus os=darwin handoff.
+	if len(got) != 1 || got[0].Kind != NudgeRemind || got[0].To != "linux" {
+		t.Fatalf("expected a generic consult nudge, got %+v", got)
+	}
+}
+
 func TestRuleNudger_BlockedNoCapablePeerSuggestsConsult(t *testing.T) {
 	// blocker mentions linux but only a darwin peer exists → fall back to "ask a peer".
 	got := RuleNudger{}.Decide(Trigger{Kind: TriggerBlocked, Agent: "linbot", Detail: "stuck on linux build"},
@@ -86,6 +108,37 @@ func TestObserve_BlockedPublishesNudge(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected a facilitator nudge on the bus")
+	}
+}
+
+// Regression for the incident: an agent that hands a decision to a peer and then reports
+// low_confidence is awaiting a reply, not stuck — the facilitator must not nudge it to consult the
+// peer it just messaged.
+func TestObserve_AwaitingPeerReplyIsNotNudged(t *testing.T) {
+	var n int
+	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), countNudger{&n})
+	clock := time.Unix(1000, 0)
+	f.now = func() time.Time {
+		return clock
+	}
+
+	// linbot hands a decision to macbot...
+	f.Observe(journal.Record{Kind: journal.KindMessage, Actor: "linbot",
+		Data: bus.Message{From: "linbot", To: bus.Agent("macbot"), Body: "scope decision A/B/C?"}})
+	// ...then reports low_confidence while awaiting direction.
+	clock = clock.Add(7 * time.Second)
+	f.Observe(journal.Record{Kind: journal.KindSystem, Actor: "linbot",
+		Data: map[string]any{"event": "report_status", "status": "low_confidence", "detail": "awaiting scope decision"}})
+	if n != 0 {
+		t.Fatalf("awaiting a peer reply must not be nudged, got %d nudges", n)
+	}
+
+	// Once the handoff grace elapses with no reply, a still-blocked agent is fair game again.
+	clock = clock.Add(f.handoff)
+	f.Observe(journal.Record{Kind: journal.KindSystem, Actor: "linbot",
+		Data: map[string]any{"event": "report_status", "status": "blocked", "detail": "still stuck, no reply"}})
+	if n != 1 {
+		t.Fatalf("a block past the handoff window should nudge, got %d", n)
 	}
 }
 

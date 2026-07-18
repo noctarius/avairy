@@ -81,6 +81,7 @@ type Facilitator struct {
 	nudger   Nudger
 	loopN    int           // identical consecutive steps that count as a loop
 	cooldown time.Duration // min gap between nudges for the same (agent, trigger)
+	handoff  time.Duration // after reaching out to a peer, how long a block counts as "awaiting", not stuck
 	now      func() time.Time
 	// FreshLook, if set, runs a clean-context one-shot session (DESIGN.md §8) — the facilitator's
 	// primary tool against loops. On a detected loop it asks for an independent take and delivers
@@ -91,6 +92,7 @@ type Facilitator struct {
 	recent    map[string][]string  // agent -> recent activity signatures
 	stale     map[string]int       // agent -> consecutive actions with nothing never-seen (circling, #14a)
 	lastNudge map[string]time.Time // (agent, trigger) -> when we last nudged it
+	lastReach map[string]time.Time // agent -> when it last reached out to a peer (awaiting a reply, not stuck)
 }
 
 // New builds a Facilitator publishing as "facilitator" onto b.
@@ -101,10 +103,12 @@ func New(b *bus.Bus, roster Roster, nudger Nudger) *Facilitator {
 		nudger:    nudger,
 		loopN:     3,
 		cooldown:  45 * time.Second,
+		handoff:   60 * time.Second,
 		now:       time.Now,
 		recent:    make(map[string][]string),
 		stale:     make(map[string]int),
 		lastNudge: make(map[string]time.Time),
+		lastReach: make(map[string]time.Time),
 	}
 }
 
@@ -128,11 +132,18 @@ func (f *Facilitator) Run(ctx context.Context, sub <-chan journal.Record) {
 // being nudged on every status report. An agent reporting progress clears its blocked
 // cooldown, so a genuine later block nudges promptly instead of waiting out the window.
 func (f *Facilitator) Observe(rec journal.Record) {
+	f.trackReach(rec)
 	if agentID, status, ok := reportStatus(rec); ok && status != "blocked" && status != "low_confidence" {
 		f.clearCooldown(agentID, TriggerBlocked)
 	}
 	t, ok := f.detect(rec)
 	if !ok || f.suppressed(t) {
+		return
+	}
+	// An agent that just reached out to a peer and then reports blocked/low_confidence is awaiting a
+	// reply, not stuck — nudging it to "consult a peer" it already messaged is noise (the incident:
+	// linux handed a scope decision to macos, then was told to hand off to macos). Loops are unaffected.
+	if t.Kind == TriggerBlocked && f.awaitingReply(t.Agent) {
 		return
 	}
 	for _, n := range f.nudger.Decide(t, f.roster.Agents()) {
@@ -324,6 +335,46 @@ func (f *Facilitator) clearCooldown(agentID string, k TriggerKind) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.lastNudge, nudgeKey(agentID, k))
+}
+
+// trackReach records when an agent reaches out to another party — a directed message to a peer, a
+// role, the team, or the facilitator dispatcher. Such an agent that then reports blocked is awaiting
+// a reply, not stalled; awaitingReply uses this to suppress a redundant consult nudge.
+func (f *Facilitator) trackReach(rec journal.Record) {
+	if rec.Kind != journal.KindMessage {
+		return
+	}
+	msg, ok := rec.Data.(bus.Message)
+	if !ok || !solicitsPeer(rec.Actor, msg) {
+		return
+	}
+	f.mu.Lock()
+	f.lastReach[rec.Actor] = f.now()
+	f.mu.Unlock()
+}
+
+// awaitingReply reports whether the agent reached out to a peer within the handoff grace window.
+func (f *Facilitator) awaitingReply(agentID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	last, ok := f.lastReach[agentID]
+	return ok && f.now().Sub(last) < f.handoff
+}
+
+// solicitsPeer reports whether msg from sender asks another party for input — a directed message to
+// a different agent, a role, the team, or the facilitator dispatcher. Broadcasts (announcements) and
+// interrupts (control signals, not requests) don't count.
+func solicitsPeer(sender string, msg bus.Message) bool {
+	if msg.Interrupt {
+		return false
+	}
+	switch msg.To.Kind {
+	case bus.ToAgent:
+		return msg.To.Value != "" && msg.To.Value != sender
+	case bus.ToRole, bus.ToTeam, bus.ToFacilitator:
+		return true
+	}
+	return false
 }
 
 // signature is the per-step key for loop detection: only tool actions count (interleaved reasoning
