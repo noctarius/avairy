@@ -42,7 +42,11 @@ func (r *Repo) AddWorktree(ctx context.Context, ref string) (Worktree, error) {
 	}
 	r.wseq++
 	id := fmt.Sprintf("wt%d", r.wseq)
-	path := filepath.Join(r.worktreeBase(), id)
+	base := r.worktreeBase()
+	if err := os.MkdirAll(base, 0o755); err != nil { // e.g. a node's <ws>/.avairy/scratch on first use
+		return Worktree{}, err
+	}
+	path := filepath.Join(base, id)
 	if _, err := r.run(ctx, "worktree", "add", "--detach", path, ref); err != nil {
 		return Worktree{}, err
 	}

@@ -93,7 +93,7 @@ func (s *Server) handleRequestCommit(ctx context.Context, req mcpgo.CallToolRequ
 
 func (s *Server) registerWorktree() {
 	s.mcp.AddTool(mcpgo.NewTool("scratch_worktree",
-		mcpgo.WithDescription("Manage a disposable checkout of the canonical repo at some ref, isolated from the live tree — for bisect / build / reproduce. Read-only w.r.t. history."),
+		mcpgo.WithDescription("Manage a disposable checkout of the canonical repo at some ref, on your own machine, isolated from the live tree — for bisect / build / reproduce. Read-only w.r.t. history."),
 		mcpgo.WithString("action", mcpgo.Required(), mcpgo.Description("create | list | remove")),
 		mcpgo.WithString("ref", mcpgo.Description("commit/branch to check out (create; default HEAD)")),
 		mcpgo.WithString("id", mcpgo.Description("worktree id to remove")),

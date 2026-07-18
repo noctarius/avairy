@@ -178,12 +178,26 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 		}
 	}
 
+	// Where the node's read-only mirror and disposable scratch worktrees live (both under the
+	// sync-excluded .avairy dir). Computed up front so the MCP proxy can intercept scratch_worktree
+	// and cut worktrees here, on this node, instead of forwarding to core's hub-side filesystem.
+	mirrorDir, scratchBase := "", ""
+	if *ws != "" {
+		mirrorDir = filepath.Join(*ws, ".avairy", "mirror.git")
+		scratchBase = filepath.Join(*ws, ".avairy", "scratch")
+	}
+
 	// Local HTTP server for agents on this machine: the MCP proxy → core bus (stamping this
 	// node's identity == agent id) plus the /gate endpoint the Claude PreToolUse hook calls.
 	if *coreMCP != "" {
 		h, err := n.MCPProxy(*coreMCP, *id)
 		if err != nil {
 			return fmt.Errorf("proxy: %w", err)
+		}
+		// scratch_worktree must run on THIS node (build/reproduce is node-local, DESIGN.md §9), so
+		// intercept it and cut worktrees off the local mirror; every other tool passes through to core.
+		if mirrorDir != "" {
+			h = control.InterceptWorktree(h, &git.Repo{Dir: mirrorDir, WorktreeBase: scratchBase})
 		}
 		mux := http.NewServeMux()
 		mux.Handle("/gate", gating.HookHandler(gateDecider(n, *id, *gateEdits)))
@@ -207,10 +221,9 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 
 	// Maintain a read-only mirror of core's repo so the agent can bisect/build past commits
 	// locally — on this node's OS — without commit rights (DESIGN.md §9). Lives under the
-	// sync-excluded .avairy dir; refreshed in the background, best-effort.
-	mirrorDir := ""
-	if *ws != "" {
-		mirrorDir = filepath.Join(*ws, ".avairy", "mirror.git")
+	// sync-excluded .avairy dir; refreshed in the background, best-effort. mirrorDir is computed
+	// above (the MCP proxy needs it to cut node-local scratch worktrees).
+	if mirrorDir != "" {
 		go func() {
 			refreshMirror(ctx, n, mirrorDir)
 			t := time.NewTicker(5 * time.Minute)
