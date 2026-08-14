@@ -117,3 +117,33 @@ func TestGitToolsGatedCommit(t *testing.T) {
 		t.Fatalf("denied commit should error: %+v", res2)
 	}
 }
+
+// An unanswered approval blocks the commit like a denial, but must not read as one: the agent is
+// told it timed out and to re-request unchanged, instead of concluding the operator refused it.
+func TestGitCommitApprovalTimeoutIsNotDenial(t *testing.T) {
+	s, _ := newTestServer(t)
+	s.RegisterAgent("alice", nil, nil)
+	s.EnableGit(gitRepoForTest(t), func(_ context.Context, _ gating.Request) (gating.Decision, error) {
+		return gating.Timeout, nil
+	})
+
+	res, err := s.handleRequestCommit(asAgent("alice"), call(map[string]any{"message": "init"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := resultText(res)
+	if !res.IsError || strings.Contains(text, "denied") {
+		t.Fatalf("timed-out commit must not read as denied: %q", text)
+	}
+	if !strings.Contains(text, "NOT a rejection") {
+		t.Fatalf("timed-out commit should say it was never ruled on: %q", text)
+	}
+	// And nothing landed — an unanswered gate still fails closed (the repo has no commits at all).
+	hist, err := s.handleGitHistory(asAgent("alice"), call(map[string]any{"mode": "log"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if log := resultText(hist); strings.Contains(log, "init") {
+		t.Fatalf("timed-out commit must not land: %q", log)
+	}
+}

@@ -30,8 +30,10 @@ func HookHandler(decide Decider) http.HandlerFunc {
 		switch {
 		case err != nil:
 			reason = "gating error: " + err.Error()
-		case d == Allow || d == AllowForSession:
+		case Allowed(d):
 			decision = "allow"
+		case d == Timeout:
+			reason = TimeoutReason
 		}
 		out := map[string]any{"hookEventName": "PreToolUse", "permissionDecision": decision}
 		if decision == "deny" {

@@ -88,6 +88,34 @@ func TestActionKey(t *testing.T) {
 	}
 }
 
+// Payload-carrying tools key on the payload's first line: three distinct commits in a row are
+// three actions, not one step repeated three times (the live false loop on request_commit).
+func TestActionKeyPayloadFirstLine(t *testing.T) {
+	commit := func(msg string) *ToolCall {
+		return &ToolCall{Name: "mcp__avairy__request_commit", Input: map[string]any{"message": msg}}
+	}
+	first := commit("warp/shmem: fix the linmem window frame lifecycle\n\nlong body here")
+	second := commit("build/kernel: add WASMOS_WARP_RUNTIME_LOAD_AOT\n\nother body")
+	if ActionKey(first) == ActionKey(second) {
+		t.Fatalf("distinct commits should key differently, both = %q", ActionKey(first))
+	}
+	// A re-request of the same commit (the gate timed out) is still the same action.
+	if ActionKey(first) != ActionKey(commit("warp/shmem: fix the linmem window frame lifecycle\n\nlong body here")) {
+		t.Fatal("re-requesting the same commit should key identically")
+	}
+	// The subject line is what shows, GitHub-style — not the whole message.
+	if got := ToolSummary(first); got != "mcp__avairy__request_commit: warp/shmem: fix the linmem window frame lifecycle …" {
+		t.Fatalf("commit summary = %q", got)
+	}
+	// Same treatment for message bodies and notes.
+	msg := func(body string) *ToolCall {
+		return &ToolCall{Name: "mcp__avairy__send_message", Input: map[string]any{"body": body}}
+	}
+	if ActionKey(msg("PROBE round 1 — findings")) == ActionKey(msg("FINAL probe applied, built clean")) {
+		t.Fatal("distinct messages should key differently")
+	}
+}
+
 func TestPatchPreviewAndToolDiff(t *testing.T) {
 	// Claude Edit: old→new becomes a unified diff mentioning both sides.
 	edit := map[string]any{"file_path": "f.go", "old_string": "a := 1", "new_string": "a := 2"}

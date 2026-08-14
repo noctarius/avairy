@@ -44,7 +44,20 @@ const (
 	Deny  Decision = "deny"
 	// AllowForSession allows this and similar actions for the rest of the session.
 	AllowForSession Decision = "allow_for_session"
+	// Timeout is an unanswered gate: nobody ruled before the request expired. It blocks the action
+	// like Deny (Allowed is the only test that lets work through), but it is not a verdict — what
+	// the agent is told must distinguish the two, or it reads "the human said no" for "the human
+	// was not looking" and re-requests the identical action.
+	Timeout Decision = "timeout"
 )
+
+// TimeoutReason is what a Timeout tells the agent: the action did not happen, but nothing was
+// rejected — so retrying the identical request is the right move, and reworking it is not.
+const TimeoutReason = "no operator answered in time — this is a timeout, NOT a rejection. " +
+	"Nothing about the request was refused: re-request it unchanged, or ask the operator on the bus."
+
+// Allowed reports whether d lets the action proceed. Everything else fails closed.
+func Allowed(d Decision) bool { return d == Allow || d == AllowForSession }
 
 // Decider renders a verdict for a gated action. It is implemented by the coordinator,
 // which may consult policy, the facilitator, or the human (TUI approvals view, DESIGN.md §7).

@@ -92,19 +92,31 @@ func wouldBlock(a *Approvals, req Approval) bool {
 	return false
 }
 
-func TestApprovalsTimeoutDenies(t *testing.T) {
+// An unanswered gate fails closed, but as its own decision: callers must be able to tell the
+// agent "nobody looked" instead of "the operator refused you".
+func TestApprovalsTimeoutIsNotADeny(t *testing.T) {
 	a := NewApprovals(40 * time.Millisecond)
-	if got := a.Ask(context.Background(), Approval{Summary: "rm -rf /"}); got != DecisionDeny {
-		t.Fatalf("unanswered request should deny, got %q", got)
+	if got := a.Ask(context.Background(), Approval{Summary: "rm -rf /"}); got != DecisionTimeout {
+		t.Fatalf("unanswered request should time out, got %q", got)
 	}
 }
 
-func TestApprovalsContextCancelDenies(t *testing.T) {
+func TestApprovalsContextCancelTimesOut(t *testing.T) {
 	a := NewApprovals(time.Hour)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if got := a.Ask(ctx, Approval{Summary: "sudo reboot"}); got != DecisionDeny {
-		t.Fatalf("cancelled request should deny, got %q", got)
+	if got := a.Ask(ctx, Approval{Summary: "sudo reboot"}); got != DecisionTimeout {
+		t.Fatalf("cancelled request should time out, got %q", got)
+	}
+}
+
+// An operator who actually denies still gets a deny — the two must not collapse back together.
+func TestApprovalsOperatorDenyStaysDeny(t *testing.T) {
+	a := NewApprovals(time.Hour)
+	done := make(chan string, 1)
+	go func() { done <- a.Ask(context.Background(), Approval{Summary: "git push --force"}) }()
+	if got := waitResolve(t, a, done, DecisionDeny); got != DecisionDeny {
+		t.Fatalf("operator deny = %q, want deny", got)
 	}
 }
 
@@ -113,11 +125,13 @@ func TestApprovalsLifecycleHooks(t *testing.T) {
 	var reqd, resolved string
 	a.OnRequest = func(ap Approval) { reqd = ap.ID }
 	a.OnResolve = func(ap Approval, d string) { resolved = d }
-	a.Ask(context.Background(), Approval{Summary: "npm install x"}) // times out → deny
+	a.Ask(context.Background(), Approval{Summary: "npm install x"}) // nobody answers → timeout
 	if reqd == "" {
 		t.Fatal("OnRequest not fired")
 	}
-	if resolved != DecisionDeny {
-		t.Fatalf("OnResolve decision = %q, want deny", resolved)
+	// The journalled decision is what the facilitator reads to tell an unanswered gate from a
+	// refusal, so the lifecycle hook must carry the timeout through verbatim.
+	if resolved != DecisionTimeout {
+		t.Fatalf("OnResolve decision = %q, want timeout", resolved)
 	}
 }

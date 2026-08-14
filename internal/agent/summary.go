@@ -90,9 +90,13 @@ func readRegion(in map[string]any) string {
 }
 
 // actionDetail picks the identifying argument of a tool call (the command, the file, the
-// pattern) — what distinguishes one invocation from another.
+// pattern) — what distinguishes one invocation from another. For payload-carrying tools the
+// identifying argument is the payload's first line: request_commit's subject line (as GitHub
+// shows a commit), send_message's opening line, a note's first line. Without it every commit
+// request — or every message — keyed as the bare tool name, so three unrelated commits in a row
+// looked to the facilitator like one step repeated three times.
 func actionDetail(in map[string]any) string {
-	for _, k := range []string{"command", "cmd", "file_path", "filePath", "path", "pattern", "query", "url"} {
+	for _, k := range []string{"command", "cmd", "file_path", "filePath", "path", "pattern", "query", "url", "message", "body", "text"} {
 		if v, ok := in[k].(string); ok && v != "" {
 			return trunc(firstLineEllipsis(v), 120)
 		}
