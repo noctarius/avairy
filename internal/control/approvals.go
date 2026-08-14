@@ -14,6 +14,11 @@ const (
 	DecisionAllow           = "allow"
 	DecisionDeny            = "deny"
 	DecisionAllowForSession = "allow_for_session" // allow this, and auto-allow this kind from this agent for the rest of the session
+	// DecisionTimeout is "nobody answered": the request expired or the caller gave up waiting. It
+	// fails closed exactly like DecisionDeny — every call site tests for allow — but it is NOT the
+	// operator's verdict, and callers that tell the agent what happened must say so. Conflating the
+	// two made agents read an unattended gate as a rejection and retry the identical request.
+	DecisionTimeout = "timeout"
 )
 
 // Approval is a pending request for the operator to allow or deny a gated action (DESIGN.md
@@ -31,8 +36,8 @@ type Approval struct {
 
 // Approvals brokers human-in-the-loop approvals: Ask registers a request and blocks; the
 // operator sees it (Pending) and rules on it (Resolve); the verdict is delivered to Ask.
-// Unanswered requests fail CLOSED (deny) on timeout or caller cancellation — a gate the human
-// never answers must not silently allow.
+// Unanswered requests fail CLOSED (DecisionTimeout, treated as deny by every caller) on timeout
+// or caller cancellation — a gate the human never answers must not silently allow.
 type Approvals struct {
 	timeout time.Duration
 
@@ -52,7 +57,8 @@ type waiter struct {
 	ch chan string
 }
 
-// NewApprovals returns a broker; unanswered requests deny after timeout (default 5m).
+// NewApprovals returns a broker; unanswered requests resolve as DecisionTimeout after timeout
+// (default 5m), which fails closed.
 func NewApprovals(timeout time.Duration) *Approvals {
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
@@ -63,7 +69,8 @@ func NewApprovals(timeout time.Duration) *Approvals {
 func sessionKey(agentID, kind string) string { return agentID + "\x00" + kind }
 
 // Ask registers req as pending and blocks until the operator resolves it, ctx is cancelled,
-// or the timeout elapses. Returns DecisionAllow or DecisionDeny (deny on cancel/timeout).
+// or the timeout elapses. Returns the operator's decision, or DecisionTimeout when none arrived
+// (cancel/timeout) — which fails closed like a deny but is reported as the unanswered gate it is.
 func (a *Approvals) Ask(ctx context.Context, req Approval) string {
 	// The locked critical section is just registration; we must NOT hold the lock across the
 	// blocking wait below, or Resolve/Pending would deadlock. So the lock lives in register().
@@ -79,7 +86,7 @@ func (a *Approvals) Ask(ctx context.Context, req Approval) string {
 	timer := time.NewTimer(a.timeout)
 	defer timer.Stop()
 
-	decision := DecisionDeny
+	decision := DecisionTimeout
 	select {
 	case d := <-w.ch:
 		decision = d

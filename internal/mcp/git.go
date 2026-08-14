@@ -78,7 +78,16 @@ func (s *Server) handleRequestCommit(ctx context.Context, req mcpgo.CallToolRequ
 		return mcpgo.NewToolResultError("request_commit: commits are not enabled (no approver)"), nil
 	}
 	d, err := s.gitApprove(ctx, gateReq)
-	if err != nil || (d != gating.Allow && d != gating.AllowForSession) {
+	switch {
+	case err == nil && gating.Allowed(d):
+		// approved — fall through to the commit
+	case err == nil && d == gating.Timeout:
+		// Nobody ruled on it. Saying "denied" here is what made agents re-request the same commit
+		// over and over (and made it look like a loop): tell them it's unanswered, so a retry is a
+		// deliberate re-ask rather than a reaction to a verdict that never happened.
+		s.jrnl.Append(journal.KindSystem, from, map[string]any{"event": "commit_timeout", "message": message})
+		return mcpgo.NewToolResultError("request_commit: " + gating.TimeoutReason), nil
+	default:
 		s.jrnl.Append(journal.KindSystem, from, map[string]any{"event": "commit_denied", "message": message})
 		return mcpgo.NewToolResultError("request_commit: denied by operator"), nil
 	}

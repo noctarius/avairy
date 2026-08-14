@@ -136,6 +136,16 @@ func (f *Facilitator) Observe(rec journal.Record) {
 	if agentID, status, ok := reportStatus(rec); ok && status != "blocked" && status != "low_confidence" {
 		f.clearCooldown(agentID, TriggerBlocked)
 	}
+	// A gated request nobody answered (§7) is the one repeat that is not the agent's doing: the
+	// broker fails closed, the action never happened, and re-asking is the correct move. Clearing
+	// the window means the retries on either side of the timeout don't accumulate into a cycle —
+	// the live incident was an operator away from the keyboard turning three re-requests of one
+	// commit into a "you're repeating the same step" nudge plus a wasted fresh-look session.
+	if agentID, ok := gateTimedOut(rec); ok {
+		f.mu.Lock()
+		f.resetLoop(agentID)
+		f.mu.Unlock()
+	}
 	t, ok := f.detect(rec)
 	if !ok || f.suppressed(t) {
 		return
@@ -182,6 +192,26 @@ func reportStatus(rec journal.Record) (agentID, status string, ok bool) {
 	}
 	status, _ = m["status"].(string)
 	return rec.Actor, status, true
+}
+
+// gateTimedOut extracts the agent from a §7 approval that expired unanswered — journalled as
+// approval_resolved with control.DecisionTimeout, or (for the commit path, whose own record is
+// what the operator console shows) commit_timeout. An operator's actual deny is not this: a
+// refused action that the agent then re-requests unchanged IS worth flagging.
+func gateTimedOut(rec journal.Record) (string, bool) {
+	if rec.Kind != journal.KindSystem {
+		return "", false
+	}
+	m, ok := rec.Data.(map[string]any)
+	if !ok {
+		return "", false
+	}
+	switch {
+	case m["event"] == "approval_resolved" && m["decision"] == "timeout",
+		m["event"] == "commit_timeout":
+		return rec.Actor, true
+	}
+	return "", false
 }
 
 func (f *Facilitator) detect(rec journal.Record) (Trigger, bool) {

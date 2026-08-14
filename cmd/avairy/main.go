@@ -1105,16 +1105,13 @@ func (cm *consultMgr) assignID(base string) string {
 
 // localGateDecider gates a local agent's actions via the §7 policy, routing gated ones to the
 // operator (TUI approvals) through the shared broker — the in-process twin of the node's
-// gateDecider. Free actions pass; gated actions block until allowed/denied (timeout → deny).
+// gateDecider. Free actions pass; gated actions block until allowed/denied (unanswered → Timeout,
+// which blocks but tells the agent it was never ruled on).
 func localGateDecider(approvals *control.Approvals, agentID string, gateEdits bool) gating.Decider {
 	policy := gating.Policy{GateEdits: gateEdits, Approve: func(ctx context.Context, req gating.Request) (gating.Decision, error) {
-		dec := approvals.Ask(ctx, control.Approval{
+		return gateDecision(approvals.Ask(ctx, control.Approval{
 			AgentID: agentID, Kind: string(req.Kind), Summary: req.Summary, Reason: req.Reason, Diff: req.Diff,
-		})
-		if dec == control.DecisionAllow || dec == control.DecisionAllowForSession {
-			return gating.Allow, nil
-		}
-		return gating.Deny, nil
+		})), nil
 	}}
 	return policy.Decide
 }
@@ -1276,11 +1273,22 @@ func boardSummary(bd *board.Board) string {
 // approvals broker, keyed by the requesting agent — so commits surface in the Approvals tab.
 func gitApprover(approvals *control.Approvals) gating.Decider {
 	return func(ctx context.Context, req gating.Request) (gating.Decision, error) {
-		dec := approvals.Ask(ctx, control.Approval{AgentID: req.AgentID, Kind: string(req.Kind), Summary: req.Summary})
-		if dec == control.DecisionAllow || dec == control.DecisionAllowForSession {
-			return gating.Allow, nil
-		}
-		return gating.Deny, nil
+		return gateDecision(approvals.Ask(ctx, control.Approval{
+			AgentID: req.AgentID, Kind: string(req.Kind), Summary: req.Summary,
+		})), nil
+	}
+}
+
+// gateDecision maps a broker verdict to a gating one. Everything but an allow blocks; an
+// unanswered gate stays distinguishable from a refusal all the way to the agent (§7).
+func gateDecision(dec string) gating.Decision {
+	switch dec {
+	case control.DecisionAllow, control.DecisionAllowForSession:
+		return gating.Allow
+	case control.DecisionTimeout:
+		return gating.Timeout
+	default:
+		return gating.Deny
 	}
 }
 

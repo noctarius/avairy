@@ -200,6 +200,81 @@ func TestObserve_DifferentFilesAreNotALoop(t *testing.T) {
 	}
 }
 
+// Regression for the live incident: an operator away from the keyboard let three commit approvals
+// expire, the broker failed closed each time, and the agent re-requested the same commit — which
+// looked like "the same step over and over" and drew a nudge plus a wasted fresh-look session. An
+// approval that nobody answered resets the window: the retry it caused isn't the agent's repetition.
+func TestObserve_UnansweredGateResetsLoopWindow(t *testing.T) {
+	var n int
+	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), countNudger{&n})
+
+	commit := journal.Record{Kind: journal.KindAgentEvent, Actor: "linbot", Data: agent.Event{
+		Type: agent.EventToolUse,
+		Tool: &agent.ToolCall{Name: "mcp__avairy__request_commit", Input: map[string]any{"message": "fix: the thing"}},
+	}}
+	timedOut := journal.Record{Kind: journal.KindSystem, Actor: "linbot",
+		Data: map[string]any{"event": "approval_resolved", "kind": "git_mutate", "decision": "timeout"}}
+
+	for range 4 {
+		f.Observe(commit)
+		f.Observe(timedOut)
+	}
+	if n != 0 {
+		t.Fatalf("re-requests caused by unanswered gates must not read as a loop, got %d nudges", n)
+	}
+
+	// An operator who actually denies is a different story: the agent re-asking for a verdict it
+	// already got is worth flagging, so the window still accumulates.
+	denied := journal.Record{Kind: journal.KindSystem, Actor: "linbot",
+		Data: map[string]any{"event": "approval_resolved", "kind": "git_mutate", "decision": "deny"}}
+	for range 3 {
+		f.Observe(commit)
+		f.Observe(denied)
+	}
+	if n != 1 {
+		t.Fatalf("re-requesting a denied commit should still trip the loop detector, got %d nudges", n)
+	}
+}
+
+// The commit path journals its own timeout record; it resets the window the same way.
+func TestObserve_CommitTimeoutResetsLoopWindow(t *testing.T) {
+	var n int
+	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), countNudger{&n})
+	for range 4 {
+		f.Observe(journal.Record{Kind: journal.KindAgentEvent, Actor: "linbot", Data: agent.Event{
+			Type: agent.EventToolUse,
+			Tool: &agent.ToolCall{Name: "mcp__avairy__request_commit", Input: map[string]any{"message": "fix: the thing"}},
+		}})
+		f.Observe(journal.Record{Kind: journal.KindSystem, Actor: "linbot",
+			Data: map[string]any{"event": "commit_timeout", "message": "fix: the thing"}})
+	}
+	if n != 0 {
+		t.Fatalf("commit timeouts must not read as a loop, got %d nudges", n)
+	}
+}
+
+// Three different commits back to back are three actions, not one repeated: the loop signature
+// keys on the commit's subject line, so a distinct message is a distinct step.
+func TestLoop_DistinctCommitsAreNotALoop(t *testing.T) {
+	commit := func(msg string) agent.Event {
+		return agent.Event{Type: agent.EventToolUse, Tool: &agent.ToolCall{
+			Name: "mcp__avairy__request_commit", Input: map[string]any{"message": msg},
+		}}
+	}
+	distinct := []agent.Event{
+		commit("build/kernel: add WASMOS_WARP_RUNTIME_LOAD_AOT\n\nbody"),
+		commit("warp/shmem: fix the linmem window frame lifecycle\n\nbody"),
+		commit("warp: identify the linmem block correctly\n\nbody"),
+	}
+	if n := loopFires(distinct); n != 0 {
+		t.Fatalf("three distinct commits should not trip the loop detector, fired %d", n)
+	}
+	same := commit("fix: same subject\n\nbody")
+	if n := loopFires([]agent.Event{same, same, same}); n != 1 {
+		t.Fatalf("the same commit re-requested three times is still a loop, fired %d", n)
+	}
+}
+
 // loopFires reports how many loop triggers a sequence of agent events produces (via a counting
 // nudger; cooldown dedups repeats, so a single detected loop is 1).
 func loopFires(events []agent.Event) int {

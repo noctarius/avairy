@@ -787,8 +787,9 @@ func buildAdapter(family, gateURL string, dec gating.Decider) (agent.Adapter, er
 
 // gateDecider is the node's §7 enforcement decision. Free actions pass; gated actions
 // (destructive commands, git mutations, installs) are routed to the human operator at core,
-// which blocks until the operator allows/denies (or it times out → deny). If core is
-// unreachable it fails closed. The verdict is logged so node-side activity is visible.
+// which blocks until the operator allows/denies (or nobody answers → Timeout, which blocks the
+// same way but is reported as unanswered, not refused). If core is unreachable it fails closed.
+// The verdict is logged so node-side activity is visible.
 func gateDecider(n *control.Node, agentID string, gateEdits bool) gating.Decider {
 	policy := gating.Policy{GateEdits: gateEdits, Approve: func(ctx context.Context, req gating.Request) (gating.Decision, error) {
 		dec, err := n.RequestApproval(ctx, control.ApprovalRequest{
@@ -798,15 +799,15 @@ func gateDecider(n *control.Node, agentID string, gateEdits bool) gating.Decider
 			fmt.Fprintf(os.Stderr, "GATE ask-core failed, denying [%s] %s: %v\n", req.Kind, req.Summary, err)
 			return gating.Deny, nil
 		}
-		if dec == control.DecisionAllow || dec == control.DecisionAllowForSession {
-			return gating.Allow, nil
-		}
-		return gating.Deny, nil
+		return gateDecision(dec), nil
 	}}
 	return func(ctx context.Context, req gating.Request) (gating.Decision, error) {
 		d, err := policy.Decide(ctx, req)
-		if err != nil || d == gating.Deny {
+		switch {
+		case err != nil || d == gating.Deny:
 			fmt.Fprintf(os.Stderr, "GATE deny [%s] %s\n", req.Kind, req.Summary)
+		case d == gating.Timeout:
+			fmt.Fprintf(os.Stderr, "GATE unanswered (timeout, not a denial) [%s] %s\n", req.Kind, req.Summary)
 		}
 		return d, err
 	}
