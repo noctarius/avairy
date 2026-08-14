@@ -165,6 +165,46 @@ func TestApplyAndView(t *testing.T) {
 	}
 }
 
+// Author colors are handed out per id in first-seen order (not hashed, so no early collisions),
+// stable on repeat, and wrap by modulo past the palette size.
+func TestAuthorColorAssignment(t *testing.T) {
+	m, _, _ := newTestModel()
+
+	// Distinct ids get sequential slots; the macos/codex hash collision is gone.
+	for i, id := range []string{"linux", "macos", "codex"} {
+		m.authorLabel(id)
+		if m.colorIdx[id] != i {
+			t.Fatalf("%s got slot %d, want %d", id, m.colorIdx[id], i)
+		}
+	}
+	// Re-seeing an id is stable and doesn't consume a new slot.
+	m.authorLabel("linux")
+	if m.colorIdx["linux"] != 0 || m.nextColor != 3 {
+		t.Fatalf("repeat should be stable: linux=%d next=%d", m.colorIdx["linux"], m.nextColor)
+	}
+
+	// The palette itself must be collision-free.
+	seen := map[string]bool{}
+	for _, c := range agentPalette {
+		if seen[c] {
+			t.Fatalf("duplicate palette color %s", c)
+		}
+		seen[c] = true
+	}
+	if len(agentPalette) != 25 {
+		t.Fatalf("expected 25 colors, got %d", len(agentPalette))
+	}
+
+	// The 26th distinct participant (slot 25) wraps to slot 0's color.
+	m2, _, _ := newTestModel()
+	for i := 0; i < 26; i++ {
+		m2.authorLabel(fmt.Sprintf("bot%d", i))
+	}
+	if slot := m2.colorIdx["bot25"]; slot != 25 || slot%len(agentPalette) != 0 {
+		t.Fatalf("26th distinct id should be slot 25 wrapping to color 0, got slot %d", slot)
+	}
+}
+
 // The Approvals tab renders pending gated actions, and y/n on a selected row resolves it.
 func TestApprovalsViewAndResolve(t *testing.T) {
 	pending := []ApprovalItem{

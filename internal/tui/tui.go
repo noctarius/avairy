@@ -5,7 +5,6 @@ package tui
 
 import (
 	"fmt"
-	"hash/fnv"
 	"regexp"
 	"runtime"
 	"sort"
@@ -201,7 +200,12 @@ type Model struct {
 	handovers  []string
 	agents     map[string]*agentState
 	agentOrder []string
-	cost       float64
+	// colorIdx assigns each participant id a stable palette slot the first time it's seen, in
+	// appearance order (nextColor is the next slot to hand out). Distinct per agent up to the
+	// palette size, then wraps — see authorLabel.
+	colorIdx  map[string]int
+	nextColor int
+	cost      float64
 
 	// /react targets: the journal seq of each agent's most recent reactable text message, plus the
 	// latest agent overall (the default target when no @agent is given).
@@ -299,15 +303,31 @@ var (
 // mentionRe matches an @<id> token (the id charset agents use as bus identities).
 var mentionRe = regexp.MustCompile(`@[A-Za-z0-9_.-]+`)
 
-// agentPalette are distinct 256-colors cycled per participant id (stable via a hash), so each
-// speaker's author label has a consistent color — the way the web console colors names.
-var agentPalette = []string{"39", "212", "114", "215", "141", "180", "45", "209", "78", "170"}
+// agentPalette are 25 maximally-distinct colors handed out per participant id in first-seen order
+// (not by hash — hashing collides for even a few agents; see authorLabel). Golden-angle hue spacing
+// with cycled lightness so consecutively-assigned agents look as different as possible, at a mid
+// lightness that reads on a dark terminal and the web's light mode alike. KEEP IN SYNC with the
+// identical palette in internal/operator/web/index.html (colorFor).
+var agentPalette = []string{
+	"#d85a5a", "#73de92", "#9641d2", "#d8c85a", "#73ccde",
+	"#d24190", "#79d85a", "#7773de", "#d27241", "#5ad8a9",
+	"#d573de", "#b4d241", "#5a99d8", "#de7389", "#41d24d",
+	"#895ad8", "#deba73", "#41d2cd", "#d85ab8", "#a4de73",
+	"#4159d2", "#d86a5a", "#73dea0", "#a841d2", "#d8d85a",
+}
 
-// authorLabel renders a participant id as a bold, per-id-colored label for a message header.
-func authorLabel(id string) string {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(id))
-	c := lipgloss.Color(agentPalette[h.Sum32()%uint32(len(agentPalette))])
+// authorLabel renders a participant id as a bold, per-id-colored label for a message header. Each id
+// gets the next free palette slot the first time it appears (stable thereafter, so an agent keeps its
+// color for the whole session); slots wrap with modulo past the palette size — distinct for any
+// realistic agent count, gracefully degrading only beyond 25 participants.
+func (m *Model) authorLabel(id string) string {
+	idx, ok := m.colorIdx[id]
+	if !ok {
+		idx = m.nextColor
+		m.colorIdx[id] = idx
+		m.nextColor++
+	}
+	c := lipgloss.Color(agentPalette[idx%len(agentPalette)])
 	return lipgloss.NewStyle().Foreground(c).Bold(true).Render(id)
 }
 
@@ -331,6 +351,7 @@ func NewModel(deps Deps) *Model {
 		dark:         true, // assume a dark terminal until RequestBackgroundColor says otherwise
 		input:        ta,
 		agents:       make(map[string]*agentState),
+		colorIdx:     make(map[string]int),
 		control:      deps.Control,
 		seen:         make(map[uint64]bool),
 		conflictExp:  make(map[string]bool),
@@ -1110,7 +1131,7 @@ func (m *Model) apply(rec journal.Record) {
 			if msg.Interrupt || msg.NoWake {
 				return // control / context-only reaction delivery — not shown in the transcript
 			}
-			header := authorLabel(msg.From) + helpStyle.Render(" → "+addrStr(msg.To))
+			header := m.authorLabel(msg.From) + helpStyle.Render(" → "+addrStr(msg.To))
 			e := convEntry{header: header, md: msg.Body, mdW: m.width,
 				text: header + "\n" + m.highlightMentions(m.markdown(msg.Body)), seq: rec.Seq}
 			if msg.From != "human" && msg.From != "facilitator" {
@@ -1129,7 +1150,7 @@ func (m *Model) apply(rec journal.Record) {
 				a.status = "working"
 				// Keep the markdown source so convLines can re-wrap it when the width changes (a
 				// backfilled entry is first rendered at the default width, before the real size #23).
-				header := authorLabel(rec.Actor)
+				header := m.authorLabel(rec.Actor)
 				m.pushEntry(convEntry{
 					header: header, md: ev.Text, mdW: m.width,
 					text: header + "\n" + m.highlightMentions(m.markdown(ev.Text)), seq: rec.Seq, agent: rec.Actor, reactable: true})
@@ -1141,7 +1162,7 @@ func (m *Model) apply(rec journal.Record) {
 				}
 			case agent.EventToolUse:
 				a.status = "working"
-				e := convEntry{text: fmt.Sprintf("%s ⚙ %s", authorLabel(rec.Actor), agent.ToolSummary(ev.Tool)), seq: rec.Seq, agent: rec.Actor}
+				e := convEntry{text: fmt.Sprintf("%s ⚙ %s", m.authorLabel(rec.Actor), agent.ToolSummary(ev.Tool)), seq: rec.Seq, agent: rec.Actor}
 				if df := agent.ToolDiff(ev.Tool); df != "" {
 					m.lastEditDiff[rec.Actor], m.lastEditAgent = df, rec.Actor
 					e.diff = df // → a clickable diff link on this row (#7/#37)
