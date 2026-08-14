@@ -943,10 +943,20 @@
         e.textContent = "No messages yet — type below to talk to the fleet.";
         logwrap.appendChild(e);
       }
+      // 25 maximally-distinct colors handed out per participant id in first-seen order (NOT by hash —
+      // hashing collides for even a few agents). KEEP IN SYNC with agentPalette in internal/tui/tui.go.
+      const AGENT_PALETTE = [
+        "#d85a5a", "#73de92", "#9641d2", "#d8c85a", "#73ccde",
+        "#d24190", "#79d85a", "#7773de", "#d27241", "#5ad8a9",
+        "#d573de", "#b4d241", "#5a99d8", "#de7389", "#41d24d",
+        "#895ad8", "#deba73", "#41d2cd", "#d85ab8", "#a4de73",
+        "#4159d2", "#d86a5a", "#73dea0", "#a841d2", "#d8d85a",
+      ];
+      const colorIdx = new Map(); // id -> palette slot, assigned once on first sight (stable thereafter)
       function colorFor(name) {
-        let h = 0;
-        for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360;
-        return `hsl(${h} 60% 62%)`;
+        let idx = colorIdx.get(name);
+        if (idx === undefined) { idx = colorIdx.size; colorIdx.set(name, idx); }
+        return AGENT_PALETTE[idx % AGENT_PALETTE.length];
       }
       // highlightMentions wraps @<agent> tokens (known agents, or @all/@everyone) in a styled span so
       // mentions pop in any message. Walks text nodes only — skips code/pre/links — to avoid touching
