@@ -1,6 +1,7 @@
 package claudecode
 
 import (
+	"strings"
 	"testing"
 
 	"avairy/internal/agent"
@@ -119,9 +120,49 @@ func TestParseLine_ResultError(t *testing.T) {
 	}
 }
 
+// The whole `message` — not just message.content — sometimes arrives as a plain STRING (seen live
+// on a node right after a slow PreToolUse gate allowed a command). Decoding it eagerly turned a line
+// we'd have dropped anyway into a spurious error event in the operator's transcript.
+func TestParseLine_StringMessage(t *testing.T) {
+	// An unhandled line type must be dropped silently, whatever shape its message has.
+	if evs, _ := parseLine([]byte(`{"type":"notice","message":"hook completed"}`)); len(evs) != 0 {
+		t.Fatalf("unhandled type should emit nothing, got %+v", evs)
+	}
+	// A handled type still reads the string as the message's text.
+	evs, _ := parseLine([]byte(`{"type":"assistant","message":"waiting on approval"}`))
+	if len(evs) != 1 || evs[0].Type != agent.EventText || evs[0].Text != "waiting on approval" {
+		t.Fatalf("string message should be one text event, got %+v", evs)
+	}
+	// A missing or null message is not an error either.
+	for _, line := range []string{`{"type":"assistant"}`, `{"type":"user","message":null}`} {
+		if evs, _ := parseLine([]byte(line)); len(evs) != 0 {
+			t.Fatalf("%s should emit nothing, got %+v", line, evs)
+		}
+	}
+}
+
 func TestParseLine_Garbage(t *testing.T) {
 	evs, _ := parseLine([]byte(`not json`))
 	if len(evs) != 1 || evs[0].Type != agent.EventError {
 		t.Fatalf("garbage: got %+v", evs)
+	}
+}
+
+// An unreadable line names itself: Raw is dropped on the node→core hop, so the offending line has to
+// be in the error text or a remote agent's parse failure is undiagnosable (as this one was).
+func TestParseLine_ErrorCarriesTheLine(t *testing.T) {
+	evs, _ := parseLine([]byte(`{"type":"assistant","message":{"role":"assistant","content":42}}`))
+	if len(evs) != 1 || evs[0].Type != agent.EventError {
+		t.Fatalf("bad content should error, got %+v", evs)
+	}
+	if !strings.Contains(evs[0].Text, `"content":42`) {
+		t.Fatalf("error should quote the line: %q", evs[0].Text)
+	}
+	// Long lines are capped, on one line, so a huge message can't flood the transcript.
+	long := `{"type":"assistant","message":{"role":"assistant","content":1,"pad":"` +
+		strings.Repeat("x\n", 400) + `"}}`
+	evs2, _ := parseLine([]byte(long))
+	if len(evs2) != 1 || len(evs2[0].Text) > 400 || strings.Contains(evs2[0].Text, "\n") {
+		t.Fatalf("error text should be capped and single-line, got %d chars", len(evs2[0].Text))
 	}
 }
