@@ -3,6 +3,7 @@ package claudecode
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 
 	"avairy/internal/agent"
 )
@@ -17,8 +18,12 @@ type rawLine struct {
 	SessionID string `json:"session_id"`
 	Model     string `json:"model"`
 
-	// assistant / user
-	Message *rawMessage `json:"message"`
+	// assistant / user. Deliberately undecoded here: a line type we don't handle must not fail the
+	// whole line because of a field we were never going to read. Claude has shipped lines carrying a
+	// STRING message (seen live: one right after a slow PreToolUse gate returned allow), and decoding
+	// eagerly turned those into a bogus "unparseable stream line" error event on an otherwise fine
+	// stream. decodeMessage handles the shapes for the types that actually need it.
+	Message json.RawMessage `json:"message"`
 
 	// result (turn done)
 	IsError      bool      `json:"is_error"`
@@ -32,6 +37,28 @@ type rawMessage struct {
 	Role    string    `json:"role"`
 	Content blockList `json:"content"`
 	Usage   *rawUsage `json:"usage"`
+}
+
+// decodeMessage decodes a line's `message`, which claude sends EITHER as the usual object OR — like
+// message.content one level down (see blockList) — as a plain string. A bare string becomes a
+// message of one text block. Returns (nil, nil) when the line carries no message at all.
+func decodeMessage(raw json.RawMessage) (*rawMessage, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil, nil
+	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return nil, err
+		}
+		return &rawMessage{Content: blockList{{Type: "text", Text: s}}}, nil
+	}
+	var m rawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
 }
 
 // blockList decodes message.content, which claude sends EITHER as an array of typed blocks (the
@@ -88,7 +115,7 @@ type rawUsage struct {
 func parseLine(line []byte) (events []agent.Event, sessionID string) {
 	var r rawLine
 	if err := json.Unmarshal(line, &r); err != nil {
-		return []agent.Event{{Type: agent.EventError, Text: "unparseable stream line: " + err.Error(), Raw: clone(line)}}, ""
+		return []agent.Event{parseError(err, line)}, ""
 	}
 
 	switch r.Type {
@@ -97,10 +124,14 @@ func parseLine(line []byte) (events []agent.Event, sessionID string) {
 		return nil, r.SessionID
 
 	case "assistant":
-		if r.Message == nil {
+		msg, err := decodeMessage(r.Message)
+		if err != nil {
+			return []agent.Event{parseError(err, line)}, ""
+		}
+		if msg == nil {
 			return nil, ""
 		}
-		for _, b := range r.Message.Content {
+		for _, b := range msg.Content {
 			switch b.Type {
 			case "text":
 				events = append(events, agent.Event{Type: agent.EventText, Text: b.Text, Raw: clone(line)})
@@ -120,10 +151,14 @@ func parseLine(line []byte) (events []agent.Event, sessionID string) {
 		return events, ""
 
 	case "user":
-		if r.Message == nil {
+		msg, err := decodeMessage(r.Message)
+		if err != nil {
+			return []agent.Event{parseError(err, line)}, ""
+		}
+		if msg == nil {
 			return nil, ""
 		}
-		for _, b := range r.Message.Content {
+		for _, b := range msg.Content {
 			if b.Type == "tool_result" {
 				events = append(events, agent.Event{
 					Type: agent.EventToolResult,
@@ -150,6 +185,29 @@ func parseLine(line []byte) (events []agent.Event, sessionID string) {
 		// rate_limit_event and any future/unknown types are dropped (not surfaced as events).
 		return nil, ""
 	}
+}
+
+// parseError reports a line we couldn't read. It embeds a bounded snippet of the line in the text
+// because Raw does NOT survive the node→core hop (control.AgentEventReport ships no raw payload), so
+// on a remote agent the Go type error was all we ever saw — enough to know something broke, never
+// enough to know which line shape did it.
+func parseError(err error, line []byte) agent.Event {
+	return agent.Event{
+		Type: agent.EventError,
+		Text: "unparseable stream line: " + err.Error() + ": " + snippet(line),
+		Raw:  clone(line),
+	}
+}
+
+// snippet renders a line for an error message: single-line and length-capped, so a huge assistant
+// message or an embedded file body can't flood the transcript.
+func snippet(line []byte) string {
+	const max = 300
+	s := strings.Join(strings.Fields(string(line)), " ")
+	if len(s) > max {
+		s = s[:max] + "…"
+	}
+	return s
 }
 
 func decodeInput(b json.RawMessage) map[string]any {
