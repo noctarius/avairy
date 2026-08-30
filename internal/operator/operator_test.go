@@ -3,9 +3,11 @@ package operator_test
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -333,4 +335,89 @@ func hasReaction(j journal.Log, seq uint64, kind string) bool {
 		}
 	}
 	return false
+}
+
+// An agent-targeted command must not vanish when the id is wrong. Both /clear and /compact end in a
+// queue keyed by agent id, so a mistyped or shortened id used to be a silent no-op under a console
+// reporting success — the live case was "/clear @linux-intel-mac" against linux-intel-macpro.
+func TestAgentCommandsRejectUnknownTarget(t *testing.T) {
+	j := journal.NewMemory()
+	var cleared, compacted []string
+	svc := &operator.Services{
+		Journal:           j,
+		Bus:               bus.New(j),
+		Roster:            func() []string { return []string{"linux-intel-macpro", "macos"} },
+		ClearSessionAgent: func(id string) { cleared = append(cleared, id) },
+		CompactAgent:      func(id string) { compacted = append(compacted, id) },
+	}
+
+	// A shortened id names its intended target rather than queueing into the void.
+	err := svc.ClearSession("linux-intel-mac")
+	if err == nil {
+		t.Fatal("a shortened agent id should be rejected")
+	}
+	if !strings.Contains(err.Error(), "linux-intel-macpro") {
+		t.Fatalf("error should suggest the real agent: %v", err)
+	}
+	if len(cleared) != 0 {
+		t.Fatalf("nothing should have been queued, got %v", cleared)
+	}
+	// An id resembling nothing on the roster is still rejected, just without a guess.
+	if err := svc.Compact("zzz"); err == nil || strings.Contains(err.Error(), "did you mean") {
+		t.Fatalf("unrelated id should be rejected with no suggestion, got %v", err)
+	}
+	if len(compacted) != 0 {
+		t.Fatalf("nothing should have been queued, got %v", compacted)
+	}
+	// A real agent goes through.
+	if err := svc.ClearSession("macos"); err != nil {
+		t.Fatalf("known agent should be accepted: %v", err)
+	}
+	if len(cleared) != 1 || cleared[0] != "macos" {
+		t.Fatalf("clear should reach macos, got %v", cleared)
+	}
+	// With no roster wired, validation fails OPEN — it must never disable the command.
+	open := &operator.Services{Journal: j, Bus: bus.New(j), ClearSessionAgent: func(id string) { cleared = append(cleared, id) }}
+	if err := open.ClearSession("whoever"); err != nil {
+		t.Fatalf("no roster should not block the command: %v", err)
+	}
+}
+
+// The verdict survives the HTTP hop, so a remote console reports the same rejection.
+func TestAgentCommandErrorOverTheWire(t *testing.T) {
+	j := journal.NewMemory()
+	var cleared []string
+	svc := &operator.Services{
+		Journal:           j,
+		Bus:               bus.New(j),
+		Roster:            func() []string { return []string{"linux-intel-macpro"} },
+		ClearSessionAgent: func(id string) { cleared = append(cleared, id) },
+	}
+	ts := httptest.NewServer(operator.NewServer(svc, "", false).Handler())
+	defer ts.Close()
+
+	post := func(agentID string) string {
+		resp, err := http.Post(ts.URL+operator.PathClear, "application/json",
+			strings.NewReader(fmt.Sprintf(`{"agent":%q}`, agentID)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Error string `json:"error"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return out.Error
+	}
+	if got := post("linux-intel-mac"); !strings.Contains(got, "unknown agent") {
+		t.Fatalf("wire error = %q, want an unknown-agent report", got)
+	}
+	if got := post("linux-intel-macpro"); got != "" {
+		t.Fatalf("known agent should succeed, got %q", got)
+	}
+	if len(cleared) != 1 {
+		t.Fatalf("only the known agent should have been cleared, got %v", cleared)
+	}
 }

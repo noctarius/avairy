@@ -262,8 +262,7 @@ func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	s.svc.Compact(req.Agent)
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, agentResponse{Error: errText(s.svc.Compact(req.Agent))})
 }
 
 func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
@@ -271,8 +270,7 @@ func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	s.svc.ClearSession(req.Agent)
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, agentResponse{Error: errText(s.svc.ClearSession(req.Agent))})
 }
 
 func (s *Server) handleConsult(w http.ResponseWriter, r *http.Request) {
@@ -317,6 +315,14 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 		return false
 	}
 	return true
+}
+
+// errText renders an error for a wire response ("" when there is none).
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

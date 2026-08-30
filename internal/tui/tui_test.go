@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -471,9 +472,11 @@ func TestMouseClick(t *testing.T) {
 
 	resolved := ""
 	m2 := NewModel(Deps{
-		Journal:          journal.NewMemory(),
-		PendingApprovals: func() []ApprovalItem { return []ApprovalItem{{ID: "a1", AgentID: "linux", Kind: "file_write", Summary: "f.go"}} },
-		ResolveApproval:  func(id, d string) { resolved = id + ":" + d },
+		Journal: journal.NewMemory(),
+		PendingApprovals: func() []ApprovalItem {
+			return []ApprovalItem{{ID: "a1", AgentID: "linux", Kind: "file_write", Summary: "f.go"}}
+		},
+		ResolveApproval: func(id, d string) { resolved = id + ":" + d },
 	})
 	m2.width, m2.height = 120, 40
 	m2.tab = tabApprovals
@@ -620,9 +623,11 @@ func TestDiffViewing(t *testing.T) {
 	}
 
 	m2 := NewModel(Deps{
-		Journal:          journal.NewMemory(),
-		PendingApprovals: func() []ApprovalItem { return []ApprovalItem{{ID: "a1", AgentID: "linux", Kind: "file_write", Summary: "f.go", Diff: "@@ -1 +1 @@\n-x\n+y"}} },
-		ResolveApproval:  func(string, string) {},
+		Journal: journal.NewMemory(),
+		PendingApprovals: func() []ApprovalItem {
+			return []ApprovalItem{{ID: "a1", AgentID: "linux", Kind: "file_write", Summary: "f.go", Diff: "@@ -1 +1 @@\n-x\n+y"}}
+		},
+		ResolveApproval: func(string, string) {},
 	})
 	m2.width, m2.height = 120, 40
 	m2.tab = tabApprovals
@@ -771,7 +776,10 @@ func TestMultilineAgentMessage(t *testing.T) {
 func TestCompactCommand(t *testing.T) {
 	m, _, _ := newTestModel()
 	var got string
-	m.deps.Compact = func(agent string) { got = agent }
+	m.deps.Compact = func(agent string) error {
+		got = agent
+		return nil
+	}
 	m.input.SetValue("/compact @linux")
 	m.submit()
 	if got != "linux" {
@@ -783,10 +791,61 @@ func TestCompactCommand(t *testing.T) {
 func TestClearSessionCommand(t *testing.T) {
 	m, _, _ := newTestModel()
 	var got string
-	m.deps.ClearSession = func(agent string) { got = agent }
+	m.deps.ClearSession = func(agent string) error {
+		got = agent
+		return nil
+	}
 	m.input.SetValue("/clear @linux")
 	m.submit()
 	if got != "linux" {
 		t.Fatalf("clear target = %q, want linux", got)
+	}
+}
+
+// A mistyped slash command must not become a message to the fleet: injecting it ships the operator's
+// typo to an agent as a prompt (live: "/cleat @agent" reached claude, which answered "Unknown
+// command: /cleat" and burned the turn while the clear never ran).
+func TestUnknownCommandIsNotInjected(t *testing.T) {
+	m, _, _ := newTestModel()
+	var injected []string
+	m.deps.Inject = func(target, body string) { injected = append(injected, target+"|"+body) }
+
+	m.input.SetValue("/cleat @linux-intel-mac")
+	m.submit()
+	if len(injected) != 0 {
+		t.Fatalf("a typo'd command must not reach an agent, got %v", injected)
+	}
+	if v := plain(m.render()); !strings.Contains(v, "unknown command: /cleat") || !strings.Contains(v, "did you mean /clear?") {
+		t.Fatalf("should report the typo and its likely fix:\n%s", v)
+	}
+
+	// A message that merely opens with a path is still a message, not a command.
+	m.input.SetValue("/tmp/jitaot2/index.txt has the run output")
+	m.submit()
+	if len(injected) != 1 {
+		t.Fatalf("a leading path should be injected, got %v", injected)
+	}
+	// And a real command still dispatches rather than being injected.
+	m.input.SetValue("/clear @linux")
+	m.submit()
+	if len(injected) != 1 {
+		t.Fatalf("a known command must not be injected, got %v", injected)
+	}
+}
+
+// An unknown target reported by core reaches the operator instead of the optimistic success line.
+func TestClearSessionReportsUnknownAgent(t *testing.T) {
+	m, _, _ := newTestModel()
+	m.deps.ClearSession = func(agent string) error {
+		return errors.New(`unknown agent "linux-intel-mac" — did you mean "linux-intel-macpro"?`)
+	}
+	m.input.SetValue("/clear @linux-intel-mac")
+	m.submit()
+	v := plain(m.render())
+	if !strings.Contains(v, "unknown agent") || !strings.Contains(v, "linux-intel-macpro") {
+		t.Fatalf("should surface core's rejection:\n%s", v)
+	}
+	if strings.Contains(v, "respawns fresh") {
+		t.Fatalf("a rejected clear must not claim success:\n%s", v)
 	}
 }

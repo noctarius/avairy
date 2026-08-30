@@ -1,7 +1,9 @@
 package operator
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"avairy/internal/agent"
@@ -199,17 +201,72 @@ func (s *Services) Reconfigure(agentID, model, effort string) {
 }
 
 // Compact triggers an on-demand context compaction of a running agent, if the feature is wired.
-func (s *Services) Compact(agentID string) {
+func (s *Services) Compact(agentID string) error {
+	if err := s.knownAgent(agentID); err != nil {
+		return err
+	}
 	if s.CompactAgent != nil {
 		s.CompactAgent(agentID)
 	}
+	return nil
 }
 
 // ClearSession discards a running agent's session and respawns it fresh, if the feature is wired.
-func (s *Services) ClearSession(agentID string) {
+func (s *Services) ClearSession(agentID string) error {
+	if err := s.knownAgent(agentID); err != nil {
+		return err
+	}
 	if s.ClearSessionAgent != nil {
 		s.ClearSessionAgent(agentID)
 	}
+	return nil
+}
+
+// knownAgent rejects a target that is not on the roster, so a mistyped or shortened id fails loudly
+// instead of vanishing. Both of these commands end in a queue keyed by agent id (Core.QueueClear /
+// QueueCompact write a map entry no node ever claims), so an unknown id used to be a silent no-op
+// under a console that cheerfully reported success — the live case was "/clear @linux-intel-mac"
+// against an agent actually named linux-intel-macpro. /consult already guards this way via
+// NodeOnline. Fails OPEN when no roster is wired: validation must never disable the command.
+func (s *Services) knownAgent(agentID string) error {
+	if agentID == "" {
+		return errors.New("no agent given")
+	}
+	if s.Roster == nil {
+		return nil
+	}
+	known := s.Roster()
+	if slices.Contains(known, agentID) {
+		return nil
+	}
+	if near := nearest(agentID, known); near != "" {
+		return fmt.Errorf("unknown agent %q — did you mean %q?", agentID, near)
+	}
+	return fmt.Errorf("unknown agent %q", agentID)
+}
+
+// nearest picks the roster entry an id most likely meant: the best prefix/substring relative of the
+// typed id (so a shortened "linux-intel-mac" points at "linux-intel-macpro"), else "".
+func nearest(id string, known []string) string {
+	best, bestLen := "", 0
+	for _, k := range known {
+		if !strings.Contains(k, id) && !strings.Contains(id, k) {
+			continue
+		}
+		if n := len(commonPrefix(k, id)); n > bestLen {
+			best, bestLen = k, n
+		}
+	}
+	return best
+}
+
+func commonPrefix(a, b string) string {
+	n := min(len(a), len(b))
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return a[:i]
 }
 
 // state assembles the snapshot the client reads while rendering.

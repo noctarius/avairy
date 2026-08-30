@@ -817,6 +817,20 @@
           });
         } catch (e) {}
       }
+      // postJSON is post() that hands back the parsed reply, for endpoints that answer with an
+      // {error} the operator has to see (an agent-targeted command naming an unknown target).
+      async function postJSON(path, body) {
+        try {
+          const r = await fetch(path, {
+            method: "POST",
+            headers: { ...hdr, "Content-Type": "application/json" },
+            body: JSON.stringify(body || {}),
+          });
+          return await r.json();
+        } catch (e) {
+          return null;
+        }
+      }
       async function getState() {
         const r = await fetch("/operator/state", { headers: hdr });
         if (!r.ok) throw new Error(r.status);
@@ -1776,6 +1790,50 @@
         }
         return { Target: target, Family: family };
       }
+      // COMMANDS are the operator slash commands send() dispatches, in order.
+      // KEEP IN SYNC with the identical list in internal/tui/tui.go (commands).
+      const COMMANDS = ["commit", "consult", "end", "react", "diff", "model", "compact", "clear"];
+      // unknownCommand returns the message to show for a leading token that looks like a slash
+      // command but isn't one, else "". Only a single bare segment counts ("/cleat", not
+      // "/tmp/x.log"), so a message that merely opens with a path is still a message.
+      function unknownCommand(text) {
+        if (!text.startsWith("/")) return "";
+        const word = text.slice(1).split(/[\s]/, 1)[0];
+        if (!word || /[/.]/.test(word) || COMMANDS.includes(word)) return "";
+        const near = closestCommand(word);
+        return "unknown command: /" + word + (near ? " — did you mean /" + near + "?" : "");
+      }
+      // closestCommand names the command a typo most likely meant — within one edit of it — else "".
+      function closestCommand(word) {
+        let best = "", bestDist = 3;
+        for (const c of COMMANDS) {
+          const d = editDistance(word, c);
+          if (d < bestDist || (d === bestDist && c.startsWith(word.slice(0, 3)))) {
+            best = c;
+            bestDist = d;
+          }
+        }
+        return bestDist > 2 ? "" : best;
+      }
+      function editDistance(a, b) {
+        let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+        for (let i = 1; i <= a.length; i++) {
+          const cur = [i];
+          for (let j = 1; j <= b.length; j++) {
+            cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+          }
+          prev = cur;
+        }
+        return prev[b.length];
+      }
+      // agentCommand runs an agent-targeted command and reports core's verdict: an unknown target
+      // has to say so, not flash success while the queued command waits for an agent that never
+      // claims it (the live case was /clear against a shortened agent id).
+      function agentCommand(path, name, agentID, okText) {
+        postJSON(path, { agent: agentID }).then((res) => {
+          flash(res && res.error ? name + ": " + res.error : okText);
+        });
+      }
       function send() {
         const ta = $("msg");
         const text = ta.value.trim();
@@ -1801,14 +1859,24 @@
         }
         if (text.startsWith("/compact")) {
           const a = text.slice(8).trim().replace(/^@/, "");
-          if (a) post("/operator/compact", { agent: a }).then(() => flash("compacting " + a + "…"));
+          if (a) agentCommand("/operator/compact", "/compact", a, "compacting " + a + "…");
           ta.value = "";
           grow();
           return;
         }
         if (text.startsWith("/clear")) {
           const a = text.slice(6).trim().replace(/^@/, "");
-          if (a) post("/operator/clear", { agent: a }).then(() => flash("clearing " + a + "'s session — respawns fresh…"));
+          if (a) agentCommand("/operator/clear", "/clear", a, "clearing " + a + "'s session — respawns fresh…");
+          ta.value = "";
+          grow();
+          return;
+        }
+        // A slash command we don't know is a TYPO, not a message: injecting it ships the operator's
+        // mistake to an agent as a prompt, which burns a turn answering it while the intended
+        // command never runs. Mirrors submit() in internal/tui/tui.go.
+        const unknown = unknownCommand(text);
+        if (unknown) {
+          flash(unknown);
           ta.value = "";
           grow();
           return;

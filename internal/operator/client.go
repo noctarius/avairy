@@ -302,12 +302,25 @@ func (c *Client) reconfigure(agent, model, effort string) {
 	_ = c.post(PathReconfigure, reconfigureRequest{Agent: agent, Model: model, Effort: effort}, nil)
 }
 
-func (c *Client) compact(agent string) {
-	_ = c.post(PathCompact, compactRequest{Agent: agent}, nil)
+func (c *Client) compact(agent string) error {
+	return c.agentCommand(PathCompact, agent)
 }
 
-func (c *Client) clearSession(agent string) {
-	_ = c.post(PathClear, compactRequest{Agent: agent}, nil)
+func (c *Client) clearSession(agent string) error {
+	return c.agentCommand(PathClear, agent)
+}
+
+// agentCommand posts an agent-targeted command and returns core's verdict, so a remote TUI reports
+// an unknown target exactly like an in-process one does.
+func (c *Client) agentCommand(path, agent string) error {
+	var resp agentResponse
+	if err := c.post(path, compactRequest{Agent: agent}, &resp); err != nil {
+		return err
+	}
+	if resp.Error != "" {
+		return errors.New(resp.Error)
+	}
+	return nil
 }
 
 func (c *Client) commit(message string) (string, error) {
