@@ -115,7 +115,12 @@ type (
 		Model  string `json:"model,omitempty"`
 		Effort string `json:"effort,omitempty"`
 	}
-	compactRequest  struct{ Agent string }
+	compactRequest struct{ Agent string }
+	// agentResponse reports whether an agent-targeted command was accepted. Error is set when the
+	// target isn't on the roster, so a mistyped id surfaces in the console instead of no-oping.
+	agentResponse struct {
+		Error string `json:"error,omitempty"`
+	}
 	consultRequest  struct{ Target, Family string }
 	consultResponse struct {
 		ID    string `json:"id"`

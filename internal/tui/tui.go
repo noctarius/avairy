@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -74,9 +75,10 @@ type Deps struct {
 	// reconfigure dialog. Nil disables it.
 	Configs func() []AgentConfig
 	// Compact asks a running agent to compact its context now. Nil disables the /compact command.
-	Compact func(agentID string)
+	// The error names an unknown target instead of letting the command vanish.
+	Compact func(agentID string) error
 	// ClearSession discards a running agent's session and respawns it fresh. Nil disables /clear.
-	ClearSession func(agentID string)
+	ClearSession func(agentID string) error
 }
 
 // AgentConfig is one agent's reconfigure surface for the dialog: whether model/effort can change
@@ -597,6 +599,17 @@ func (m *Model) submit() tea.Cmd {
 		m.clearSessionCmd(strings.TrimSpace(rest))
 		return nil
 	}
+	// A slash command we don't know is a TYPO, not a message: injecting it ships the operator's
+	// mistake to an agent as a prompt, which burns a turn answering it while the intended command
+	// never runs (live: "/cleat @agent" reached claude, which replied "Unknown command: /cleat").
+	if name, suggestion, ok := unknownCommand(text); ok {
+		msg := "unknown command: /" + name
+		if suggestion != "" {
+			msg += " — did you mean /" + suggestion + "?"
+		}
+		m.addConversation(helpStyle.Render(msg))
+		return nil
+	}
 	if m.deps.Inject == nil {
 		return nil
 	}
@@ -606,6 +619,64 @@ func (m *Model) submit() tea.Cmd {
 	}
 	m.deps.Inject("", text)
 	return nil
+}
+
+// commands are the operator slash commands submit dispatches, in the order they're tried above.
+// KEEP IN SYNC with the identical list in internal/operator/web/index.html (send).
+var commands = []string{"commit", "consult", "end", "react", "diff", "model", "compact", "clear"}
+
+// unknownCommand reports a leading token that looks like a slash command but isn't one, with the
+// closest real command as a suggestion. Only a single bare segment counts ("/cleat", not
+// "/tmp/x.log"), so a message that merely opens with a path is still a message.
+func unknownCommand(text string) (name, suggestion string, ok bool) {
+	if !strings.HasPrefix(text, "/") {
+		return "", "", false
+	}
+	word := text[1:]
+	if i := strings.IndexAny(word, " \t\n"); i >= 0 {
+		word = word[:i]
+	}
+	if word == "" || strings.ContainsAny(word, "/.") || slices.Contains(commands, word) {
+		return "", "", false
+	}
+	return word, closestCommand(word), true
+}
+
+// closestCommand names the command a typo most likely meant — within one edit of it, or sharing its
+// first three letters — else "" (no guess is better than a wrong one).
+func closestCommand(word string) string {
+	best, bestDist := "", 3
+	for _, c := range commands {
+		d := editDistance(word, c)
+		if d < bestDist || (d == bestDist && strings.HasPrefix(c, word[:min(3, len(word))])) {
+			best, bestDist = c, d
+		}
+	}
+	if bestDist > 2 {
+		return ""
+	}
+	return best
+}
+
+// editDistance is Levenshtein over two short command words (one row, rolled).
+func editDistance(a, b string) int {
+	prev := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur := make([]int, len(b)+1)
+		cur[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[len(b)]
 }
 
 // showDiff opens the most recent edit diff for an agent in the modal. Args: "[@agent]" — defaults
@@ -669,7 +740,10 @@ func (m *Model) compactCmd(arg string) {
 		m.addConversation(helpStyle.Render("usage: /compact @agent"))
 		return
 	}
-	m.deps.Compact(mention)
+	if err := m.deps.Compact(mention); err != nil {
+		m.addConversation(helpStyle.Render("/compact: " + err.Error()))
+		return
+	}
 	m.addConversation(helpStyle.Render("→ compacting " + mention + "…"))
 }
 
@@ -684,7 +758,10 @@ func (m *Model) clearSessionCmd(arg string) {
 		m.addConversation(helpStyle.Render("usage: /clear @agent (discards its session — fresh context)"))
 		return
 	}
-	m.deps.ClearSession(mention)
+	if err := m.deps.ClearSession(mention); err != nil {
+		m.addConversation(helpStyle.Render("/clear: " + err.Error()))
+		return
+	}
 	m.addConversation(helpStyle.Render("→ clearing " + mention + "'s session (respawns fresh when idle)…"))
 }
 
