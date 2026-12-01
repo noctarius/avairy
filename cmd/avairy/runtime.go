@@ -317,6 +317,11 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 		approvals: rt.approvals, mcpSrv: mcpSrv, gateEdits: d.gateEdits, nodeOnline: rs.nodeOnline,
 		cancel: map[string]context.CancelFunc{}, node: map[string]string{}, used: map[string]bool{},
 	}
+	rs.mu.Lock()
+	if rs.primary != "" && rs.primary != id {
+		rt.consults.scope = "-" + id
+	}
+	rs.mu.Unlock()
 	svc.Consult = rt.consults.Open
 	svc.CloseConsult = rt.consults.Close
 
