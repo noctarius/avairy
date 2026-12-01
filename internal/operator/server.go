@@ -61,6 +61,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(PathConsult, s.auth(s.handleConsult))
 	mux.HandleFunc(PathClose, s.auth(s.handleClose))
 	mux.HandleFunc(PathSearch, s.auth(s.handleSearch))
+	s.registerProjectRoutes(mux)
 	return mux
 }
 

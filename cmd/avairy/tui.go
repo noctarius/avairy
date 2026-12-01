@@ -18,24 +18,32 @@ func tuiCommand() *cli.Command {
 		Name:  "tui",
 		Usage: "attach the operator console to a remote core",
 		Commands: []*cli.Command{{
-			Name:  "connect",
-			Usage: "attach the operator console (the same TUI) to a remote core",
-			Flags: []cli.Flag{
-				&cli.StringFlag{Name: "core", Usage: "core control API base URL (e.g. https://host:7700); or via --join"},
-				&cli.StringFlag{Name: "token", Usage: "operator API bearer token (from core's startup output / TUI)"},
-				&cli.StringFlag{Name: "ca", Usage: "PEM cert/CA to trust for an https core (self-signed/internal CA)"},
-				&cli.BoolFlag{Name: "insecure", Usage: "skip TLS verification for an https core (DEV ONLY — exposes the channel to MITM)"},
-				&cli.StringFlag{Name: "join", Usage: "operator-join string (core URL + CA + token or cert)"},
-				&cli.StringFlag{Name: "join-file", Usage: "file with an operator-join (core's .avairy/operator-join, or one from `core add-operator`)"},
-			},
+			Name:   "connect",
+			Usage:  "attach the operator console (the same TUI) to a remote core",
+			Flags:  operatorConnFlags(),
 			Action: runTUIConnect,
 		}},
 	}
 }
 
-func runTUIConnect(_ context.Context, cmd *cli.Command) error {
-	core := cmd.String("core")
-	token := cmd.String("token")
+// operatorConnFlags are the flags every operator-API client (the remote TUI, `avairy project`)
+// uses to reach core.
+func operatorConnFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringFlag{Name: "core", Usage: "core control API base URL (e.g. https://host:7700); or via --join"},
+		&cli.StringFlag{Name: "token", Usage: "operator API bearer token (from core's startup output / TUI)"},
+		&cli.StringFlag{Name: "ca", Usage: "PEM cert/CA to trust for an https core (self-signed/internal CA)"},
+		&cli.BoolFlag{Name: "insecure", Usage: "skip TLS verification for an https core (DEV ONLY — exposes the channel to MITM)"},
+		&cli.StringFlag{Name: "join", Usage: "operator-join string (core URL + CA + token or cert)"},
+		&cli.StringFlag{Name: "join-file", Usage: "file with an operator-join (core's .avairy/operator-join, or one from `core add-operator`)"},
+	}
+}
+
+// operatorConn resolves core's URL, the operator token and an HTTP client (TLS trust + optional
+// operator client cert) from the operatorConnFlags.
+func operatorConn(cmd *cli.Command) (core, token string, httpClient *http.Client, err error) {
+	core = cmd.String("core")
+	token = cmd.String("token")
 	caFile := cmd.String("ca")
 	insecure := cmd.Bool("insecure")
 
@@ -45,7 +53,7 @@ func runTUIConnect(_ context.Context, cmd *cli.Command) error {
 	if cmd.String("join") != "" || cmd.String("join-file") != "" {
 		jb, err := control.ReadJoin(cmd.String("join"), cmd.String("join-file"))
 		if err != nil {
-			return err
+			return "", "", nil, err
 		}
 		core = jb.Core
 		joinCA = jb.CA
@@ -55,27 +63,34 @@ func runTUIConnect(_ context.Context, cmd *cli.Command) error {
 		clientCert, clientKey = jb.ClientCert, jb.ClientKey
 	}
 	if core == "" {
-		return fmt.Errorf("need --core (or --join/--join-file)")
+		return "", "", nil, fmt.Errorf("need --core (or --join/--join-file)")
 	}
 
 	// TLS trust + optional operator client cert (mTLS). A join's CA/cert take precedence, else
 	// --ca / --insecure; a plain-http core needs none.
-	httpClient := http.DefaultClient
+	httpClient = http.DefaultClient
 	switch {
 	case len(clientCert) > 0 || len(joinCA) > 0:
 		c, err := control.TLSClientPEM(joinCA, insecure, clientCert, clientKey)
 		if err != nil {
-			return fmt.Errorf("tls: %w", err)
+			return "", "", nil, fmt.Errorf("tls: %w", err)
 		}
 		httpClient = c
 	case caFile != "" || insecure:
 		c, err := control.TLSClient(caFile, insecure)
 		if err != nil {
-			return fmt.Errorf("tls: %w", err)
+			return "", "", nil, fmt.Errorf("tls: %w", err)
 		}
 		httpClient = c
 	}
+	return core, token, httpClient, nil
+}
 
+func runTUIConnect(_ context.Context, cmd *cli.Command) error {
+	core, token, httpClient, err := operatorConn(cmd)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	client, err := operator.Connect(ctx, core, token, httpClient)

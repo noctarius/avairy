@@ -62,6 +62,7 @@ func main() {
 			coreCommand(),
 			nodeCommand(),
 			tuiCommand(),
+			projectCommand(),
 			hookCommand(),
 			{Name: "version", Usage: "print the build version", Action: func(context.Context, *cli.Command) error {
 				fmt.Println(buildinfo.String())
@@ -222,6 +223,7 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 		Journal: jrnl, Roster: roster, Tasks: bd.List,
 		Notes:     func() []board.Note { return mcpSrv.Blackboard().Read("") }, // blackboard view (#27)
 		Approvals: approvals, Conflicts: conflictBroker, Bus: b,
+		Projects: projects,
 	}
 	// Reconfigure a core-local agent directly; serveControlAPI overrides this to also route to nodes.
 	svc.ReconfigureAgent = func(agentID, rcModel, rcEffort string) {

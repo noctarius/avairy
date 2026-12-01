@@ -52,6 +52,9 @@ type Services struct {
 	// ClearSessionAgent discards a running agent's session and respawns it with a fresh context.
 	// nil disables the feature.
 	ClearSessionAgent func(agentID string)
+	// Projects is the project registry behind the lifecycle API (create/edit/archive/delete). nil
+	// disables project management.
+	Projects ProjectStore
 }
 
 // Inject publishes a human message: target "" broadcasts, else it's an agent id. A leading "@<id> "
