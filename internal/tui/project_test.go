@@ -52,3 +52,20 @@ func TestProjectCommand(t *testing.T) {
 		t.Fatalf("/project leaked to the bus as a message: %v", injected)
 	}
 }
+
+// The fleet line badges an agent with the other projects it works in.
+func TestFleetBadgesOtherProjects(t *testing.T) {
+	m := NewModel(Deps{
+		Journal: journal.NewMemory(),
+		Project: "api",
+		AgentProjects: func() map[string][]string {
+			return map[string][]string{"box": {"api", "web", "docs"}, "solo": {"api"}}
+		},
+	})
+	if got := m.elsewhere("box"); !strings.Contains(got, "+web,docs") {
+		t.Fatalf("box badge = %q, want +web,docs", got)
+	}
+	if got := m.elsewhere("solo"); got != "" {
+		t.Fatalf("an agent only in this project got a badge: %q", got)
+	}
+}

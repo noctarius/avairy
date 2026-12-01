@@ -91,6 +91,10 @@ type State struct {
 	Roster    []string       `json:"roster"`
 	Control   *ControlState  `json:"control,omitempty"`
 	Configs   []AgentConfig  `json:"configs,omitempty"` // reconfigure options per agent
+	// Project is the project this state is for; AgentProjects maps each node agent to every
+	// project it works in (the consoles badge agents that also work elsewhere).
+	Project       string              `json:"project,omitempty"`
+	AgentProjects map[string][]string `json:"agentProjects,omitempty"`
 }
 
 // Action request/response bodies.

@@ -190,7 +190,9 @@ runs **every active project** side by side; the one it opened is the *primary* â
 shows it first and local agents (`--live`/`--demo`) work in it. In the TUI, `/project` lists the
 running projects and `/project <id>` switches to one; the web console has a project picker in its
 header; `avairy tui connect --project <id>` attaches straight to one. Every console also shows
-pending approvals from all projects, tagged with the project. A node's agent works in the projects named by `--project`
+pending approvals from all projects, tagged with the project, and badges agents that also work in
+other projects (`+web,docs`). Project lifecycle and node attach/detach/enroll events are recorded in
+a core-wide journal under `.avairy/core/`. A node's agent works in the projects named by `--project`
 (repeatable; one session each) â€” see [`avairy node join`](#avairy-node-join-the-agent-daemon--one-per-agent).
 
 `--workspace <dir>` still works: it opens the project living in that dir, registering it on first
