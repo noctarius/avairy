@@ -46,6 +46,7 @@ import (
 	"avairy/internal/journal"
 	"avairy/internal/mcp"
 	"avairy/internal/operator"
+	"avairy/internal/project"
 	"avairy/internal/runner"
 	"avairy/internal/supervisor"
 	"avairy/internal/tui"
@@ -158,46 +159,27 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	// project repo (even without --tls-auto, which is what also calls this via EnsureCA).
 	_ = control.EnsureStateDir(".avairy")
 
-	// Durable, segmented, append-only journal (DESIGN.md §10) under .avairy/; falls back to
-	// memory-only. The in-memory log is a bounded ring — full history lives in the on-disk segments.
-	journalPath := filepath.Join(".avairy", "journal.jsonl")
-	snapshotPath := filepath.Join(".avairy", "snapshot.json")
-	stateDir := filepath.Dir(journalPath)
-	const journalRingCapacity = 20000 // live in-memory tail; older history is read from segments on demand
-
-	var jrnl journal.Log = journal.NewMemory()
-	var jf *journal.File
-	if f, err := journal.OpenFile(journalPath); err == nil {
-		f.Memory.SetCapacity(journalRingCapacity) // bound RAM: keep only the recent tail live
-		jf = f
-		jrnl = f
-		defer f.Close()
+	// Projects (PROPOSAL-MULTI-PROJECT.md): each owns its journal, board, blackboard and hub under
+	// .avairy/projects/<id>/. A legacy single-project .avairy/ migrates into the default project on
+	// first start. For now core runs only the default project; --workspace seeds it.
+	projects, err := project.Open(".avairy")
+	if err != nil {
+		fail("open projects", err)
 	}
-	b := bus.New(jrnl)
-	bd := board.New(jrnl)
-	mcpSrv := mcp.NewServer(b, bd, jrnl)
-	bb := mcpSrv.Blackboard()
-
-	// Resume the materialized views from the last snapshot, then replay only the journal tail after
-	// it (DESIGN.md §10) rather than the whole history — this is what bounds restart cost. Replay is
-	// idempotent (last-write-wins), so when the snapshot is very recent we widen the tail back to
-	// ~ring capacity, which harmlessly re-applies a few records and refills the live in-memory tail
-	// for the TUI/console backfill.
-	resumeSeq, snapErr := board.LoadSnapshot(snapshotPath, bd, bb)
-	if snapErr != nil {
-		fmt.Fprintln(os.Stderr, "avairy: load snapshot (replaying full journal):", snapErr)
-		resumeSeq = 0
+	if *workspaceDir != "" {
+		if _, err := projects.SetWorkspace(project.DefaultID, *workspaceDir); err != nil {
+			fail("set default project workspace", err)
+		}
+	} else if m, ok := projects.Get(project.DefaultID); ok {
+		*workspaceDir = m.Workspace // reuse the dir an earlier run seeded from
 	}
-	readFrom := resumeSeq
-	if head, _ := journal.HeadSeq(stateDir); head > journalRingCapacity && head-journalRingCapacity < readFrom {
-		readFrom = head - journalRingCapacity
+	proj, err := openCoreProject(projects, project.DefaultID)
+	if err != nil {
+		fail("open default project", err)
 	}
-	tail, _ := journal.ReadSegmentsSince(stateDir, readFrom)
-	bd.Restore(tail) // rebuild the task board from the snapshot tail (§4)
-	bb.Restore(tail) // resume durable shared memory (§4/§8)
-	if jf != nil {
-		jf.Memory.Restore(decodeRecords(tail)) // seed the live ring from the tail
-	}
+	defer proj.Close()
+	jrnl, b, bd, mcpSrv := proj.jrnl, proj.bus, proj.board, proj.mcpSrv
+	stateDir := proj.dir
 	// fresh_look: any agent can request a clean-context second opinion (DESIGN.md §8).
 	mcpSrv.EnableFreshLook(makeFreshLook(*family, *model, bd, mcpSrv.Blackboard()))
 
@@ -294,7 +276,7 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	// Queryable SQLite projection of the journal (DESIGN.md §10): search over message/agent content
 	// and a seq→segment map for locating old records in the cold archive. Always-on but fail-soft —
 	// the JSONL segments remain the source of truth, so a DB failure just disables querying.
-	if ix, err := index.Open(filepath.Join(stateDir, "index.db")); err != nil {
+	if ix, err := index.Open(proj.indexPath()); err != nil {
 		fmt.Fprintln(os.Stderr, "avairy: open journal index (search disabled):", err)
 	} else {
 		svc.JournalIndex = ix
@@ -317,7 +299,7 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	// serveControlAPI; it returns a cleanup to run at exit.
 	if *advertise != "" {
 		defer serveControlAPI(controlDeps{
-			ctx: ctx, jrnl: jrnl, b: b, mcpSrv: mcpSrv, svc: svc,
+			ctx: ctx, jrnl: jrnl, b: b, mcpSrv: mcpSrv, proj: proj, svc: svc,
 			approvals: approvals, conflicts: conflictBroker, consults: consults,
 			ca: ca, serverCert: serverCert, caPEM: caPEM,
 			opToken: opToken, httpLog: httpLog, mtlsEnabled: mtlsEnabled,
@@ -383,6 +365,7 @@ type controlDeps struct {
 	jrnl        journal.Log
 	b           *bus.Bus
 	mcpSrv      *mcp.Server
+	proj        *coreProject
 	svc         *operator.Services
 	approvals   *control.Approvals
 	conflicts   *control.Conflicts
@@ -417,7 +400,7 @@ func serveControlAPI(d controlDeps) func() {
 
 	// Restore the canonical hub from disk so a core restart doesn't lose state (DESIGN.md §9);
 	// persist it periodically and on clean shutdown.
-	hubPath := filepath.Join(".avairy", "hub.json")
+	hubPath := d.proj.hubPath()
 	hub, err := workspace.LoadHub(hubPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "avairy: load hub (starting empty):", err)
@@ -446,7 +429,7 @@ func serveControlAPI(d controlDeps) func() {
 	// Snapshot the materialized views (task board + blackboard) with the journal seq they reflect,
 	// so a restart replays only the tail after the snapshot instead of the whole journal (DESIGN.md
 	// §10). Persisted on a timer and on clean shutdown.
-	snapshotPath := filepath.Join(".avairy", "snapshot.json")
+	snapshotPath := d.proj.snapshotPath()
 	saveSnapshot := func() {
 		if err := board.SaveSnapshot(snapshotPath, jrnl.Head(), mcpSrv.Board(), mcpSrv.Blackboard()); err != nil {
 			fmt.Fprintln(os.Stderr, "avairy: persist snapshot:", err)
