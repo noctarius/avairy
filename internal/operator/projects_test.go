@@ -61,7 +61,7 @@ func TestProjectLifecycleOverTheWire(t *testing.T) {
 	if m, err := c.UpdateProject("api", project.Patch{Description: &desc}); err != nil || m.Description != desc {
 		t.Fatalf("UpdateProject = %+v, %v", m, err)
 	}
-	if err := c.DeleteProject("api", false); err == nil || !strings.Contains(err.Error(), "archived") {
+	if err := c.DeleteProject("api", false, false); err == nil || !strings.Contains(err.Error(), "archived") {
 		t.Fatalf("delete of an active project err = %v, want must-be-archived", err)
 	}
 	if _, err := c.ArchiveProject("open"); err == nil || !strings.Contains(err.Error(), "primary project") {
@@ -76,13 +76,13 @@ func TestProjectLifecycleOverTheWire(t *testing.T) {
 	if _, err := c.ArchiveProject("api"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.DeleteProject("api", true); err != nil {
+	if err := c.DeleteProject("api", true, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "api")); !os.IsNotExist(err) {
 		t.Fatalf("purge left the project dir: %v", err)
 	}
-	if err := c.DeleteProject("api", false); err == nil || !strings.Contains(err.Error(), "404") {
+	if err := c.DeleteProject("api", false, false); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("second delete err = %v, want a 404", err)
 	}
 

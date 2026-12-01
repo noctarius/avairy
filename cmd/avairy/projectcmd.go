@@ -29,7 +29,7 @@ type projectAPI interface {
 	UpdateProject(id string, p project.Patch) (project.Meta, error)
 	ArchiveProject(id string) (project.Meta, error)
 	UnarchiveProject(id string) (project.Meta, error)
-	DeleteProject(id string, purgeDir bool) error
+	DeleteProject(id string, purgeDir, force bool) error
 	AttachProject(id, agentID string) error
 	DetachProject(id, agentID string) error
 }
@@ -105,7 +105,8 @@ func projectCommand() *cli.Command {
 			{
 				Name: "delete", Usage: "permanently delete an archived project's state (its dir is kept)", ArgsUsage: "<id>",
 				Flags: append(operatorConnFlags(),
-					&cli.BoolFlag{Name: "purge-dir", Usage: "also delete the project dir <root>/<id> (never an external --path dir)"},
+					&cli.BoolFlag{Name: "purge-dir", Usage: "also delete the project dir <root>/<id> (never an external --path dir); refused if it has uncommitted changes or commits no remote has"},
+					&cli.BoolFlag{Name: "force", Usage: "with --purge-dir: delete the dir even if it has unsaved work"},
 					&cli.BoolFlag{Name: "yes", Usage: "skip the confirmation prompt"},
 				),
 				Action: func(_ context.Context, cmd *cli.Command) error {
@@ -278,7 +279,7 @@ func deleteProject(cmd *cli.Command, c projectAPI) error {
 			return fmt.Errorf("confirmation did not match; nothing deleted")
 		}
 	}
-	if err := c.DeleteProject(id, purge); err != nil {
+	if err := c.DeleteProject(id, purge, cmd.Bool("force")); err != nil {
 		return err
 	}
 	fmt.Printf("deleted project %s\n", id)

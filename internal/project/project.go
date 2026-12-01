@@ -371,9 +371,13 @@ func (s *Store) Unarchive(id string) (Meta, error) {
 	})
 }
 
+// ErrUnsavedWork is returned when purging a project dir would lose uncommitted or unpushed work.
+var ErrUnsavedWork = errors.New("project dir has work that isn't saved anywhere else")
+
 // Delete permanently removes an archived project's state. The project dir is the operator's code
-// (possibly with unpushed commits), so it's kept unless purgeDir; an external dir is never deleted.
-func (s *Store) Delete(id string, purgeDir bool) error {
+// (possibly with unpushed commits), so it's kept unless purgeDir; an external dir is never deleted,
+// and a dir holding uncommitted changes or commits no remote has is only deleted with force.
+func (s *Store) Delete(ctx context.Context, id string, purgeDir, force bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.meta[id]
@@ -385,6 +389,15 @@ func (s *Store) Delete(id string, purgeDir bool) error {
 	}
 	if purgeDir && m.Path != "" {
 		return fmt.Errorf("refusing to delete external project dir %s; remove it yourself", m.Path)
+	}
+	if purgeDir && !force {
+		unsaved, err := git.UnsavedWork(ctx, s.WorkDir(m))
+		if err != nil {
+			return fmt.Errorf("check %s for unsaved work (pass force to delete anyway): %w", s.WorkDir(m), err)
+		}
+		if unsaved != "" {
+			return fmt.Errorf("%w: %s has %s (push or commit it, or pass force)", ErrUnsavedWork, s.WorkDir(m), unsaved)
+		}
 	}
 	// Drop the metadata first: if removing the rest fails midway, the leftover dir is no longer a
 	// project (load skips dirs without project.json) instead of a half-deleted one.
