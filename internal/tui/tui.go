@@ -79,6 +79,12 @@ type Deps struct {
 	Compact func(agentID string) error
 	// ClearSession discards a running agent's session and respawns it fresh. Nil disables /clear.
 	ClearSession func(agentID string) error
+
+	// Project is the project this console shows ("" for a core without projects); it's in the
+	// header. Projects lists the projects core runs; nil disables /project. Switching projects
+	// ends Run with the chosen id (see RunSwitch) so the caller reopens the console on it.
+	Project  string
+	Projects func() []string
 }
 
 // AgentConfig is one agent's reconfigure surface for the dialog: whether model/effort can change
@@ -191,7 +197,8 @@ const reactWindow = 5
 
 // Model is the Bubble Tea model.
 type Model struct {
-	deps Deps
+	deps     Deps
+	switchTo string // set by /project <id>: Run returns it so the caller reopens on that project
 	sub  <-chan journal.Record
 
 	width, height int
@@ -599,6 +606,9 @@ func (m *Model) submit() tea.Cmd {
 		m.clearSessionCmd(strings.TrimSpace(rest))
 		return nil
 	}
+	if rest, ok := strings.CutPrefix(text, "/project"); ok {
+		return m.projectCmd(strings.TrimSpace(rest))
+	}
 	// A slash command we don't know is a TYPO, not a message: injecting it ships the operator's
 	// mistake to an agent as a prompt, which burns a turn answering it while the intended command
 	// never runs (live: "/cleat @agent" reached claude, which replied "Unknown command: /cleat").
@@ -623,7 +633,39 @@ func (m *Model) submit() tea.Cmd {
 
 // commands are the operator slash commands submit dispatches, in the order they're tried above.
 // KEEP IN SYNC with the identical list in internal/operator/web/index.html (send).
-var commands = []string{"commit", "consult", "end", "react", "diff", "model", "compact", "clear"}
+// ("project" is TUI-only: the web console picks its project in the page instead.)
+var commands = []string{"commit", "consult", "end", "react", "diff", "model", "compact", "clear", "project"}
+
+// projectCmd handles "/project" (list the projects core runs) and "/project <id>" (switch this
+// console to that project: the program quits with switchTo set and the caller reopens it there).
+func (m *Model) projectCmd(arg string) tea.Cmd {
+	if m.deps.Projects == nil {
+		m.addConversation(helpStyle.Render("/project: this core doesn't run projects"))
+		return nil
+	}
+	ids := m.deps.Projects()
+	if arg == "" {
+		var parts []string
+		for _, id := range ids {
+			if id == m.deps.Project {
+				id += " (this console)"
+			}
+			parts = append(parts, id)
+		}
+		m.addConversation(helpStyle.Render("projects: " + strings.Join(parts, ", ") + " — switch with /project <id>"))
+		return nil
+	}
+	switch {
+	case arg == m.deps.Project:
+		m.addConversation(helpStyle.Render("/project: already on " + arg))
+		return nil
+	case !slices.Contains(ids, arg):
+		m.addConversation(helpStyle.Render("/project: no running project " + arg + " (running: " + strings.Join(ids, ", ") + ")"))
+		return nil
+	}
+	m.switchTo = arg
+	return tea.Quit
+}
 
 // unknownCommand reports a leading token that looks like a slash command but isn't one, with the
 // closest real command as a suggestion. Only a single bare segment counts ("/cleat", not
@@ -1474,6 +1516,9 @@ func (m *Model) render() string {
 	var b strings.Builder
 
 	b.WriteString(titleStyle.Render("avairy") + helpStyle.Render("  single-machine collaboration"))
+	if m.deps.Project != "" {
+		b.WriteString(helpStyle.Render("  ·  project: ") + titleStyle.Render(m.deps.Project))
+	}
 	b.WriteString("\n")
 
 	controlLines := 0
@@ -1840,7 +1885,17 @@ func truncate(s string, w int) string {
 // Run starts the TUI against the live core services. It blocks until the user quits.
 // (Alt-screen is requested per-View in v2; see View().)
 func Run(deps Deps) error {
-	p := tea.NewProgram(NewModel(deps))
-	_, err := p.Run()
+	_, err := RunSwitch(deps)
 	return err
+}
+
+// RunSwitch runs the console like Run, and also returns the project the operator switched to with
+// /project <id> ("" when they quit) — the caller reopens the console on that project.
+func RunSwitch(deps Deps) (string, error) {
+	p := tea.NewProgram(NewModel(deps))
+	final, err := p.Run()
+	if fm, ok := final.(*Model); ok && err == nil {
+		return fm.switchTo, nil
+	}
+	return "", err
 }

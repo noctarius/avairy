@@ -98,11 +98,44 @@ func runTUIConnect(_ context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	client, err := operator.ConnectProject(ctx, core, token, cmd.String("project"), httpClient)
-	if err != nil {
-		return fmt.Errorf("connect: %w", err)
+	// /project <id> in the console reconnects it to that project.
+	api := operator.NewAPIClient(core, token, httpClient)
+	proj := cmd.String("project")
+	for {
+		next, err := runTUIOn(core, token, proj, httpClient, api)
+		if err != nil || next == "" {
+			return err
+		}
+		proj = next
 	}
-	return tui.Run(client.Deps())
+}
+
+// runTUIOn attaches the console to one project ("" → core's primary) until the operator quits or
+// switches; it returns the project switched to.
+func runTUIOn(core, token, proj string, httpClient *http.Client, api *operator.Client) (string, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel() // ends this project's journal stream
+	client, err := operator.ConnectProject(ctx, core, token, proj, httpClient)
+	if err != nil {
+		return "", fmt.Errorf("connect: %w", err)
+	}
+	deps := client.Deps()
+	deps.Project = proj
+	deps.Projects = func() []string {
+		list, err := api.ListProjects()
+		if err != nil {
+			return nil
+		}
+		var ids []string
+		for _, m := range list {
+			if !m.Archived {
+				ids = append(ids, m.ID)
+			}
+		}
+		return ids
+	}
+	if proj == "" {
+		deps.Project = "primary"
+	}
+	return tui.RunSwitch(deps)
 }

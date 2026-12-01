@@ -289,8 +289,21 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 		fmt.Println("avairy: shutting down")
 		return nil
 	}
-	// The attached TUI runs in-process against the same operator surface a remote client uses.
-	return tui.Run(primary.svc.Deps())
+	// The attached TUI runs in-process against the same operator surface a remote client uses. It
+	// opens on the primary project; /project <id> reopens it on another running project.
+	current := primary
+	for {
+		deps := current.svc.Deps()
+		deps.Project = current.meta.ID
+		deps.Projects = rs.ids
+		next, err := tui.RunSwitch(deps)
+		if err != nil || next == "" {
+			return err
+		}
+		if rt := rs.get(next); rt != nil {
+			current = rt
+		}
+	}
 }
 
 // controlDeps are the built components + flag pointers serveControlAPI needs.

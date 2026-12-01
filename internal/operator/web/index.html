@@ -729,6 +729,7 @@
       <header>
         <span class="brand">avairy</span>
         <span class="sub">operator console</span>
+        <select id="projectSel" title="project this console shows" style="display: none"></select>
         <span class="spacer"></span>
         <span class="pill" id="cost">$0.00</span>
         <span class="pill tok" id="token" title="click to copy enroll token" style="display: none"></span>
@@ -796,9 +797,53 @@
     </div>
 
     <script>
-      const token = new URLSearchParams(location.search).get("token") || "";
-      const authq = token ? "?token=" + encodeURIComponent(token) : "";
-      const hdr = token ? { Authorization: "Bearer " + token } : {};
+      const params = new URLSearchParams(location.search);
+      const token = params.get("token") || "";
+      // The project this console shows ("" → core's primary). Every API call names it (header, or
+      // ?project= for the EventSource, which can't set headers); the header picker reloads onto another.
+      const project = params.get("project") || "";
+      const qs = new URLSearchParams();
+      if (token) qs.set("token", token);
+      if (project) qs.set("project", project);
+      const authq = qs.toString() ? "?" + qs.toString() : "";
+      const hdr = {
+        ...(token ? { Authorization: "Bearer " + token } : {}),
+        ...(project ? { "X-Avairy-Project": project } : {}),
+      };
+
+      // Fill the project picker from core's registry (active projects only); hidden when core has
+      // a single project or doesn't manage projects.
+      async function loadProjects() {
+        try {
+          const r = await fetch("/operator/projects", { headers: hdr });
+          if (!r.ok) return;
+          const list = (await r.json()).filter((p) => !p.archived);
+          const sel = document.getElementById("projectSel");
+          if (list.length < 2 && !project) return;
+          sel.innerHTML = "";
+          if (!project) {
+            const o = document.createElement("option");
+            o.value = "";
+            o.textContent = "primary project";
+            sel.appendChild(o);
+          }
+          for (const p of list) {
+            const o = document.createElement("option");
+            o.value = p.id;
+            o.textContent = p.name && p.name !== p.id ? p.id + " — " + p.name : p.id;
+            sel.appendChild(o);
+          }
+          sel.value = project;
+          sel.style.display = "";
+          sel.onchange = () => {
+            const next = new URLSearchParams(location.search);
+            if (sel.value) next.set("project", sel.value);
+            else next.delete("project");
+            location.search = next.toString();
+          };
+        } catch (e) {}
+      }
+      loadProjects();
 
       const agents = new Map(); // id -> status
       const agentCost = {}; // id -> spend USD (#26)
