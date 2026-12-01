@@ -3,9 +3,12 @@ package operator
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"avairy/internal/journal"
 	"avairy/internal/project"
@@ -19,6 +22,7 @@ import (
 //	POST   /operator/projects/{id}/archive     archive
 //	POST   /operator/projects/{id}/unarchive   unarchive
 //	DELETE /operator/projects/{id}[?purge=1]   delete an archived project (purge: also its dir)
+//	GET    /operator/projects/{id}/export      the project as a .tar.gz (state + git bundle)
 //	POST   /operator/projects/{id}/attach      attach a node's agent   (body: {"agent": "<node id>"})
 //	POST   /operator/projects/{id}/detach      detach a node's agent   (body: {"agent": "<node id>"})
 const PathProjects = "/operator/projects"
@@ -32,6 +36,7 @@ type ProjectStore interface {
 	Archive(id string) (project.Meta, error)
 	Unarchive(id string) (project.Meta, error)
 	Delete(ctx context.Context, id string, purgeDir, force bool) error
+	Export(ctx context.Context, id string, w io.Writer) error
 }
 
 var (
@@ -134,6 +139,14 @@ func (s *Services) DeleteProject(id string, purgeDir, force bool) error {
 	return nil
 }
 
+// ExportProject writes project id as a gzipped tar (see project.Store.Export).
+func (s *Services) ExportProject(ctx context.Context, id string, w io.Writer) error {
+	if s.Projects == nil {
+		return ErrNoProjects
+	}
+	return s.Projects.Export(ctx, id, w)
+}
+
 // ErrNoNodes is returned for attach/detach on a core that doesn't serve the node control API.
 var ErrNoNodes = errors.New("attach/detach needs nodes: start core with --advertise")
 
@@ -185,8 +198,26 @@ func (s *Server) registerProjectRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+PathProjects+"/{id}/archive", s.auth(s.handleArchiveProject))
 	mux.HandleFunc("POST "+PathProjects+"/{id}/unarchive", s.auth(s.handleUnarchiveProject))
 	mux.HandleFunc("DELETE "+PathProjects+"/{id}", s.auth(s.handleDeleteProject))
+	mux.HandleFunc("GET "+PathProjects+"/{id}/export", s.auth(s.handleExport))
 	mux.HandleFunc("POST "+PathProjects+"/{id}/attach", s.auth(s.handleAttach))
 	mux.HandleFunc("POST "+PathProjects+"/{id}/detach", s.auth(s.handleDetach))
+}
+
+// handleExport streams the project archive. Errors before the first byte become a status; a
+// failure mid-stream truncates the archive (the client sees a corrupt gzip, not a silent success).
+func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.svc.Projects == nil {
+		writeProjectError(w, ErrNoProjects)
+		return
+	}
+	if _, ok := s.svc.Projects.Get(id); !ok {
+		writeProjectError(w, fmt.Errorf("%w: %s", project.ErrNotFound, id))
+		return
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", "attachment; filename="+id+".tar.gz")
+	_ = s.svc.ExportProject(r.Context(), id, w)
 }
 
 // attachRequest names the node agent to attach/detach.
@@ -341,6 +372,26 @@ func (c *Client) UnarchiveProject(id string) (project.Meta, error) {
 	var out project.Meta
 	err := c.post(PathProjects+"/"+id+"/unarchive", struct{}{}, &out)
 	return out, err
+}
+
+// ExportProject downloads project id's archive into w.
+func (c *Client) ExportProject(_ context.Context, id string, w io.Writer) error {
+	req, err := http.NewRequest(http.MethodGet, c.base+PathProjects+"/"+id+"/export", nil)
+	if err != nil {
+		return err
+	}
+	c.authHeader(req)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("operator %s: %s: %s", req.URL.Path, resp.Status, strings.TrimSpace(string(msg)))
+	}
+	_, err = io.Copy(w, resp.Body)
+	return err
 }
 
 // AttachProject attaches node agent agentID to project id.

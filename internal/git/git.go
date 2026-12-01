@@ -242,3 +242,18 @@ func UnsavedWork(ctx context.Context, dir string) (string, error) {
 	}
 	return strings.Join(parts, ", "), nil
 }
+
+// BundleAll writes a git bundle of every ref in the repo at dir to path. It reports false (and
+// writes nothing) when dir isn't a git work tree or has no commits yet.
+func BundleAll(ctx context.Context, dir, path string) (bool, error) {
+	if out, err := runGit(ctx, dir, "rev-parse", "--is-inside-work-tree"); err != nil || strings.TrimSpace(out) != "true" {
+		return false, nil
+	}
+	if _, err := runGit(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD"); err != nil {
+		return false, nil // no commits yet
+	}
+	if _, err := runGit(ctx, dir, "bundle", "create", path, "--all"); err != nil {
+		return false, err
+	}
+	return true, nil
+}
