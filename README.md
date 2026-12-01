@@ -186,7 +186,10 @@ avairy core run --project api
 `avairy project list | create | set | archive | unarchive | delete` talks to the core running in
 the workspace (or a remote one via `--core`/`--join`), and edits the workspace directly when none
 runs. Core opens `--project <id>`, else the project it opened last, else the only one. For now core
-runs **one project at a time**; running several at once is in progress.
+runs **every active project** side by side; the one it opened is the *primary* — the attached TUI
+shows it and local agents (`--live`/`--demo`) work in it. Attach a console to another project with
+`avairy tui connect --project <id>`. A node's agent works in the projects named by `--project`
+(repeatable; one session each) — see [`avairy node join`](#avairy-node-join-the-agent-daemon--one-per-agent).
 
 `--workspace <dir>` still works: it opens the project living in that dir, registering it on first
 use. An existing pre-projects `.avairy/` is adopted automatically on first start — when core ran
@@ -544,7 +547,8 @@ plus a join for `tui connect`. (Both take `--advertise-port` to override the def
 | `--token <tok>`                       | —                | Enrollment token (or a client cert via a join bundle).                                |
 | `--id <name>`                         | —                | Node id — also the agent's bus identity.                                              |
 | `--os <name>`                         | host OS          | OS capability this node advertises.                                                   |
-| `--workspace <dir>`                   | —                | Local dir synced to/from the canonical workspace.                                     |
+| `--workspace <dir>`                   | —                | Local dir synced to/from the canonical workspace; with `--project`, the node's workspace root (project `<id>` syncs into `<dir>/<id>`). |
+| `--project <id>`                      | core's primary   | Project the agent works in; repeat for several (one session each, one proxy port: `/p/<id>/mcp`). |
 | `--proxy <addr>`                      | `127.0.0.1:7800` | Local MCP proxy listen address the agent connects to.                                 |
 | `--interval <dur>`                    | `2s`             | Sync/heartbeat cadence.                                                               |
 | `--family <fam>`                      | —                | Spawn & drive the agent here (`claude`/`codex`/`copilot`/`grok`); empty = proxy-only. |

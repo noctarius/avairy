@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,6 +24,7 @@ import (
 	"avairy/internal/control"
 	"avairy/internal/gating"
 	"avairy/internal/git"
+	"avairy/internal/project"
 	"avairy/internal/workspace"
 )
 
@@ -40,13 +42,14 @@ func nodeCommand() *cli.Command {
 				&cli.StringFlag{Name: "token", Usage: "one-time enrollment token (or a client cert via --join)"},
 				&cli.StringFlag{Name: "id", Usage: "node id — also the agent's bus identity"},
 				&cli.StringFlag{Name: "os", Value: runtime.GOOS, Usage: "node OS capability"},
-				&cli.StringFlag{Name: "workspace", Usage: "workspace directory to sync (optional)"},
+				&cli.StringFlag{Name: "workspace", Usage: "directory to sync (optional); with --project, the node's workspace root: project <id> syncs into <workspace>/<id>"},
+				&cli.StringSliceFlag{Name: "project", Usage: "project the agent works in (repeatable; one session each); default: core's primary project"},
 				&cli.StringFlag{Name: "proxy", Value: "127.0.0.1:7800", Usage: "local MCP proxy listen address"},
 				&cli.DurationFlag{Name: "interval", Value: 2 * time.Second, Usage: "sync/heartbeat interval"},
 				&cli.StringFlag{Name: "family", Usage: "spawn & drive the agent here: claude | codex | copilot | grok (empty = proxy only)"},
 				&cli.StringFlag{Name: "model", Usage: "model for the spawned agent (family default if empty)"},
-			&cli.StringFlag{Name: "effort", Usage: "reasoning effort for the spawned agent (family-specific, e.g. claude low|medium|high|xhigh|max; empty = family default)"},
-			&cli.IntFlag{Name: "auto-compact", Usage: "auto-compact the agent's context past this many tokens so long sessions don't blow the window (codex model_auto_compact_token_limit; 0 = family default)"},
+				&cli.StringFlag{Name: "effort", Usage: "reasoning effort for the spawned agent (family-specific, e.g. claude low|medium|high|xhigh|max; empty = family default)"},
+				&cli.IntFlag{Name: "auto-compact", Usage: "auto-compact the agent's context past this many tokens so long sessions don't blow the window (codex model_auto_compact_token_limit; 0 = family default)"},
 				&cli.StringFlag{Name: "role", Usage: "system prompt / role for the spawned agent"},
 				&cli.BoolFlag{Name: "gate-edits", Usage: "also require operator approval for file edits"},
 				&cli.StringFlag{Name: "ca", Usage: "PEM cert/CA to trust for an https core (self-signed/internal CA)"},
@@ -100,6 +103,7 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 	join := ref(cmd.String("join"))
 	joinFile := ref(cmd.String("join-file"))
 	idleSleep := ref(cmd.Duration("idle-sleep"))
+	projects := cmd.StringSlice("project")
 
 	// A join bundle supplies core URL + how to trust/authenticate in one string, overriding the
 	// individual flags (DESIGN.md §4). It carries either an enrollment token or an mTLS client cert.
@@ -132,17 +136,13 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 	if *coreMCP == "" {
 		*coreMCP = *core
 	}
-
-	// The local workspace is this node's synced copy; create it if absent (it gets populated
-	// by SyncDown from the canonical hub).
-	if *ws != "" {
-		if err := os.MkdirAll(*ws, 0o755); err != nil {
-			return fmt.Errorf("workspace: %w", err)
+	for _, p := range projects {
+		if !project.ValidID(p) {
+			return fmt.Errorf("--project %q: %w", p, project.ErrInvalidID)
 		}
-		// Self-ignore the node's <ws>/.avairy (mirror, session, scratch) so it's never committed to
-		// the synced project repo.
-		_ = control.EnsureStateDir(filepath.Join(*ws, ".avairy"))
 	}
+	slices.Sort(projects)
+	projects = slices.Compact(projects)
 
 	n := control.NewNode(*core, *id)
 	// TLS trust + (optional) mTLS client identity. A join's CA/client-cert take precedence; else
@@ -164,105 +164,188 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 		}
 		n.HTTP = client
 	}
-	if err := n.Enroll(*token, *osName, nodeCaps(*osName, *family, *model, *effort)); err != nil {
+	if err := n.EnrollProjects(*token, *osName, nodeCaps(*osName, *family, *model, *effort), projects); err != nil {
 		return fmt.Errorf("enroll: %w", err)
 	}
 	fmt.Printf("enrolled node %q (os=%s) with core %s\n", *id, *osName, *core)
 
-	// Adopt the hub's versions for files already present locally before the first sync, so a
-	// pre-populated workspace (or a restart — base is in-memory) doesn't push everything from base 0
-	// and report a spurious conflict on every file.
-	if *ws != "" {
-		if err := n.ResumeFromHub(*ws); err != nil {
-			fmt.Fprintln(os.Stderr, "avairy node: resume from hub:", err)
+	// One session per project the agent works in, each with its own project-scoped client (sharing
+	// the enrollment), synced dir and agent. Without --project there's one session on core's primary
+	// project, synced into --workspace itself — the layout before projects. With projects,
+	// --workspace is the node's workspace root and project <id> syncs into <root>/<id>, like core's.
+	var sessions []*nodeSession
+	if len(projects) == 0 {
+		sessions = append(sessions, &nodeSession{n: n, ws: *ws})
+	}
+	for _, p := range projects {
+		s := &nodeSession{n: n.ForProject(p), project: p, prefix: "/p/" + p}
+		if *ws != "" {
+			s.ws = filepath.Join(*ws, p)
 		}
+		sessions = append(sessions, s)
 	}
 
-	// Where the node's read-only mirror and disposable scratch worktrees live (both under the
-	// sync-excluded .avairy dir). Computed up front so the MCP proxy can intercept scratch_worktree
-	// and cut worktrees here, on this node, instead of forwarding to core's hub-side filesystem.
-	mirrorDir, scratchBase := "", ""
-	if *ws != "" {
-		mirrorDir = filepath.Join(*ws, ".avairy", "mirror.git")
-		scratchBase = filepath.Join(*ws, ".avairy", "scratch")
+	for _, s := range sessions {
+		if s.ws == "" {
+			continue
+		}
+		// The local workspace is this session's synced copy; create it if absent (it gets populated
+		// by SyncDown from the canonical hub).
+		if err := os.MkdirAll(s.ws, 0o755); err != nil {
+			return fmt.Errorf("workspace: %w", err)
+		}
+		// Self-ignore the session's <ws>/.avairy (mirror, session, scratch) so it's never committed to
+		// the synced project repo.
+		_ = control.EnsureStateDir(filepath.Join(s.ws, ".avairy"))
+		// Adopt the hub's versions for files already present locally before the first sync, so a
+		// pre-populated workspace (or a restart — base is in-memory) doesn't push everything from base
+		// 0 and report a spurious conflict on every file.
+		if err := s.n.ResumeFromHub(s.ws); err != nil {
+			fmt.Fprintln(os.Stderr, "avairy node: resume from hub:", s.label(), err)
+		}
+		// Where the session's read-only mirror and disposable scratch worktrees live (both under the
+		// sync-excluded .avairy dir). Computed up front so the MCP proxy can intercept
+		// scratch_worktree and cut worktrees here, on this node, instead of forwarding to core.
+		s.mirrorDir = filepath.Join(s.ws, ".avairy", "mirror.git")
+		s.scratchBase = filepath.Join(s.ws, ".avairy", "scratch")
 	}
 
-	// Local HTTP server for agents on this machine: the MCP proxy → core bus (stamping this
-	// node's identity == agent id) plus the /gate endpoint the Claude PreToolUse hook calls.
-	if *coreMCP != "" {
-		h, err := n.MCPProxy(*coreMCP, *id)
+	// Local HTTP server for agents on this machine: per session, the MCP proxy → that project's bus
+	// on core (stamping this node's identity == agent id) plus the /gate endpoint the Claude
+	// PreToolUse hook calls. Sessions share one port, routed by path prefix (/p/<project>/…); the
+	// pre-projects single session is served at the root (/mcp, /gate).
+	mux := http.NewServeMux()
+	for _, s := range sessions {
+		h, err := s.n.MCPProxy(*coreMCP, *id)
 		if err != nil {
 			return fmt.Errorf("proxy: %w", err)
 		}
 		// scratch_worktree must run on THIS node (build/reproduce is node-local, DESIGN.md §9), so
-		// intercept it and cut worktrees off the local mirror; every other tool passes through to core.
-		if mirrorDir != "" {
-			h = control.InterceptWorktree(h, &git.Repo{Dir: mirrorDir, WorktreeBase: scratchBase})
+		// intercept it and cut worktrees off the local mirror; every other tool passes through.
+		if s.mirrorDir != "" {
+			h = control.InterceptWorktree(h, &git.Repo{Dir: s.mirrorDir, WorktreeBase: s.scratchBase})
 		}
-		mux := http.NewServeMux()
-		mux.Handle("/gate", gating.HookHandler(gateDecider(n, *id, *gateEdits)))
-		mux.Handle("/", h) // MCP proxy (serves /mcp)
-		// Bind up front so a port clash aborts join with a clear message instead of leaving a
-		// zombie node whose proxy died in the background (the agent can't reach the bus then).
-		ln, err := net.Listen("tcp", *proxy)
-		if err != nil {
-			return fmt.Errorf("proxy: cannot bind %s: %w (another node running on this host? pass --proxy to pick a free port)", *proxy, err)
-		}
-		go func() {
-			fmt.Printf("MCP proxy for agent %q at http://%s/mcp → %s (gate at /gate)\n", *id, *proxy, *coreMCP)
-			if err := http.Serve(ln, mux); err != nil {
-				fmt.Fprintln(os.Stderr, "avairy node: proxy server:", err)
-			}
-		}()
+		mux.Handle(s.prefix+"/gate", gating.HookHandler(gateDecider(s.n, *id, *gateEdits)))
+		mux.Handle(s.prefix+"/", http.StripPrefix(s.prefix, h)) // MCP proxy (serves <prefix>/mcp)
 	}
+	// Bind up front so a port clash aborts join with a clear message instead of leaving a zombie
+	// node whose proxy died in the background (the agent can't reach the bus then).
+	ln, err := net.Listen("tcp", *proxy)
+	if err != nil {
+		return fmt.Errorf("proxy: cannot bind %s: %w (another node running on this host? pass --proxy to pick a free port)", *proxy, err)
+	}
+	for _, s := range sessions {
+		fmt.Printf("MCP proxy for agent %q%s at http://%s%s/mcp → %s (gate at %s/gate)\n", *id, s.label(), *proxy, s.prefix, *coreMCP, s.prefix)
+	}
+	go func() {
+		if err := http.Serve(ln, mux); err != nil {
+			fmt.Fprintln(os.Stderr, "avairy node: proxy server:", err)
+		}
+	}()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Maintain a read-only mirror of core's repo so the agent can bisect/build past commits
-	// locally — on this node's OS — without commit rights (DESIGN.md §9). Lives under the
-	// sync-excluded .avairy dir; refreshed in the background, best-effort. mirrorDir is computed
-	// above (the MCP proxy needs it to cut node-local scratch worktrees).
-	if mirrorDir != "" {
+	cfg := nodeSessionConfig{
+		id: *id, coreMCP: *coreMCP, proxy: *proxy, interval: *interval, family: *family, model: *model,
+		effort: *effort, autoCompact: *autoCompact, role: *role, gateEdits: *gateEdits, idleSleep: *idleSleep,
+	}
+	// Spawn every session's agent first, so a bad family/model/effort aborts join with a clear error.
+	for _, s := range sessions {
+		if err := s.start(ctx, cfg); err != nil {
+			return fmt.Errorf("spawn agent%s: %w", s.label(), err)
+		}
+	}
+	var wg sync.WaitGroup
+	for _, s := range sessions {
+		wg.Add(1)
 		go func() {
-			refreshMirror(ctx, n, mirrorDir)
-			t := time.NewTicker(5 * time.Minute)
-			defer t.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.C:
-					refreshMirror(ctx, n, mirrorDir)
-				}
-			}
+			defer wg.Done()
+			s.loop(ctx, cfg)
 		}()
 	}
+	<-ctx.Done()
+	fmt.Println("avairy node: shutting down")
+	wg.Wait()
+	return nil
+}
 
-	// Optionally spawn & drive the agent on this node, wired to the local MCP proxy. coreMCP is
-	// always set by now (the join's Bus or --core), so the proxy below has a target. reconfigCh
-	// carries operator model/effort changes from the heartbeat loop into the agent's run loop.
-	var reconfigCh chan control.ReconfigureCommand
-	var compactCh, clearCh chan struct{}
-	if *family != "" {
-		reconfigCh = make(chan control.ReconfigureCommand, 8)
-		compactCh = make(chan struct{}, 4)
-		clearCh = make(chan struct{}, 4)
-		if err := spawnAgent(ctx, n, *family, *id, *role, *model, *effort, *autoCompact, *ws, *proxy, mirrorDir, agent.SessionPersistent, *gateEdits, *idleSleep, reconfigCh, compactCh, clearCh); err != nil {
-			return fmt.Errorf("spawn agent: %w", err)
-		}
+// nodeSessionConfig is the agent/sync configuration every session of a node shares.
+type nodeSessionConfig struct {
+	id, coreMCP, proxy    string
+	interval              time.Duration
+	family, model, effort string
+	autoCompact           int
+	role                  string
+	gateEdits             bool
+	idleSleep             time.Duration
+}
+
+// nodeSession is the node's agent working in one project: a project-scoped client, the synced
+// project dir, its git mirror, the agent's session and its sync/heartbeat loop.
+type nodeSession struct {
+	n           *control.Node
+	project     string // "" → core's primary project (a node started without --project)
+	prefix      string // the session's path prefix on the local proxy ("" or /p/<project>)
+	ws          string // synced project dir ("" → no sync)
+	mirrorDir   string
+	scratchBase string
+
+	reconfigCh chan control.ReconfigureCommand
+	compactCh  chan struct{}
+	clearCh    chan struct{}
+	consults   *nodeConsultMgr
+}
+
+// label names the session's project in log lines ("" for the single pre-projects session).
+func (s *nodeSession) label() string {
+	if s.project == "" {
+		return ""
 	}
+	return " [" + s.project + "]"
+}
 
+// start keeps the session's mirror fresh and spawns its agent (if the node drives one).
+func (s *nodeSession) start(ctx context.Context, cfg nodeSessionConfig) error {
+	// Maintain a read-only mirror of the project's canonical repo so the agent can bisect/build
+	// past commits locally — on this node's OS — without commit rights (DESIGN.md §9). Lives under
+	// the sync-excluded .avairy dir; refreshed in the background, best-effort.
+	if s.mirrorDir != "" {
+		go func() {
+			refreshMirror(ctx, s.n, s.mirrorDir)
+			every(ctx, 5*time.Minute, func() {
+				refreshMirror(ctx, s.n, s.mirrorDir)
+			})
+		}()
+	}
+	s.consults = &nodeConsultMgr{
+		n: s.n, coreMCP: cfg.coreMCP, family: cfg.family, model: cfg.model, effort: cfg.effort, gateEdits: cfg.gateEdits,
+		cancel: map[string]context.CancelFunc{},
+	}
+	if cfg.family == "" {
+		return nil // proxy-only node
+	}
+	// Spawn & drive the agent, wired to the session's local MCP proxy. reconfigCh carries operator
+	// model/effort changes from the heartbeat loop into the agent's run loop.
+	s.reconfigCh = make(chan control.ReconfigureCommand, 8)
+	s.compactCh = make(chan struct{}, 4)
+	s.clearCh = make(chan struct{}, 4)
+	return spawnAgent(ctx, s.n, cfg.family, cfg.id, cfg.role, cfg.model, cfg.effort, cfg.autoCompact, s.ws, cfg.proxy+s.prefix, s.mirrorDir, agent.SessionPersistent, cfg.gateEdits, cfg.idleSleep, s.reconfigCh, s.compactCh, s.clearCh)
+}
+
+// loop syncs the session's dir both ways and heartbeats its project until ctx is cancelled.
+func (s *nodeSession) loop(ctx context.Context, cfg nodeSessionConfig) {
+	n, ws := s.n, s.ws
 	syncUp := func() {
-		if *ws == "" {
+		if ws == "" {
 			return
 		}
-		conflicts, err := n.SyncUp(*ws)
+		conflicts, err := n.SyncUp(ws)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "syncUp:", err)
+			fmt.Fprintln(os.Stderr, "syncUp"+s.label()+":", err)
 		}
 		for _, c := range conflicts {
-			fmt.Printf("CONFLICT %s (hub v%d) — needs reconciliation\n", c.Path, c.HubVersion)
+			fmt.Printf("CONFLICT%s %s (hub v%d) — needs reconciliation\n", s.label(), c.Path, c.HubVersion)
 		}
 	}
 
@@ -270,74 +353,68 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 	// and the driver for heartbeat + SyncDown (pulling others' changes can't be event-driven —
 	// there's no server→node push).
 	var watch <-chan struct{}
-	if *ws != "" {
-		if ch, err := workspace.Watch(ctx, *ws, workspace.IgnoreFor(*ws)); err != nil {
+	if ws != "" {
+		if ch, err := workspace.Watch(ctx, ws, workspace.IgnoreFor(ws)); err != nil {
 			fmt.Fprintln(os.Stderr, "avairy node: watch (falling back to poll):", err)
 		} else {
 			watch = ch
 		}
 	}
 
-	nodeConsults := &nodeConsultMgr{
-		n: n, coreMCP: *coreMCP, family: *family, model: *model, effort: *effort, gateEdits: *gateEdits,
-		cancel: map[string]context.CancelFunc{},
-	}
-
-	ticker := time.NewTicker(*interval)
+	ticker := time.NewTicker(cfg.interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			fmt.Println("avairy node: shutting down")
-			return nil
+			return
 		case <-watch:
 			syncUp() // local change → propagate now
 		case <-ticker.C:
 			if err := n.Heartbeat(); err != nil {
-				fmt.Fprintln(os.Stderr, "heartbeat:", err)
+				fmt.Fprintln(os.Stderr, "heartbeat"+s.label()+":", err)
 			}
 			// The operator's verdict on a held startup conflict (#21) rides back on the heartbeat.
-			if d := n.TakeDirective(); d != "" && *ws != "" {
-				fmt.Printf("operator chose %q for held startup conflicts\n", d)
-				if err := n.ApplyDirective(*ws, d); err != nil {
+			if d := n.TakeDirective(); d != "" && ws != "" {
+				fmt.Printf("operator chose %q for held startup conflicts%s\n", d, s.label())
+				if err := n.ApplyDirective(ws, d); err != nil {
 					fmt.Fprintln(os.Stderr, "apply directive:", err)
 				}
 			}
 			// Conflicts the agent resolved via resolve_conflict (#22): unlock + pull canonical BEFORE
 			// syncUp, so the marker scan doesn't re-lock the still-markered file first.
-			if u := n.TakeUnlocks(); len(u) > 0 && *ws != "" {
-				if err := n.ApplyUnlocks(*ws, u); err != nil {
+			if u := n.TakeUnlocks(); len(u) > 0 && ws != "" {
+				if err := n.ApplyUnlocks(ws, u); err != nil {
 					fmt.Fprintln(os.Stderr, "apply unlocks:", err)
 				}
 			}
 			// Operator-spawned ephemeral consults targeted at this node (#24).
 			for _, c := range n.TakeConsults() {
-				nodeConsults.apply(ctx, c)
+				s.consults.apply(ctx, c)
 			}
 			// Operator model/effort changes → the agent's run loop (best-effort; dropped only if the
 			// small queue overflows or there's no driven agent on this node).
 			for _, rc := range n.TakeReconfigures() {
 				select {
-				case reconfigCh <- rc:
+				case s.reconfigCh <- rc:
 				default:
 				}
 			}
 			if n.TakeCompact() {
 				select {
-				case compactCh <- struct{}{}:
+				case s.compactCh <- struct{}{}:
 				default:
 				}
 			}
 			if n.TakeClearSession() {
 				select {
-				case clearCh <- struct{}{}:
+				case s.clearCh <- struct{}{}:
 				default:
 				}
 			}
 			syncUp()
-			if *ws != "" {
-				if err := n.SyncDown(*ws); err != nil {
-					fmt.Fprintln(os.Stderr, "syncDown:", err)
+			if ws != "" {
+				if err := n.SyncDown(ws); err != nil {
+					fmt.Fprintln(os.Stderr, "syncDown"+s.label()+":", err)
 				}
 			}
 		}
@@ -492,12 +569,17 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 	if mirrorDir != "" {
 		role += mirrorRole(ws, mirrorDir)
 	}
-	_, pport, err := net.SplitHostPort(proxy)
+	// proxy is host:port, optionally followed by the session's path prefix (/p/<project>).
+	hostport, prefix, _ := strings.Cut(proxy, "/")
+	if prefix != "" {
+		prefix = "/" + prefix
+	}
+	_, pport, err := net.SplitHostPort(hostport)
 	if err != nil {
 		return err
 	}
-	proxyURL := "http://127.0.0.1:" + pport + "/mcp"
-	gateURL := "http://127.0.0.1:" + pport + "/gate"
+	proxyURL := "http://127.0.0.1:" + pport + prefix + "/mcp"
+	gateURL := "http://127.0.0.1:" + pport + prefix + "/gate"
 
 	ad, err := buildAdapter(family, gateURL, gateDecider(n, agentID, gateEdits))
 	if err != nil {
@@ -522,7 +604,7 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 		mu         sync.Mutex
 		lastActive = time.Now()
 		working    bool
-		curModel   = model  // mutable: a reconfigure updates these; a respawn picks them up
+		curModel   = model // mutable: a reconfigure updates these; a respawn picks them up
 		curEffort  = effort
 	)
 	touch := func() {
