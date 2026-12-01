@@ -163,7 +163,11 @@ func withLocalProjects(cmd *cli.Command, fn func(*cli.Command, projectAPI) error
 	if err != nil {
 		return err
 	}
-	return fn(cmd, &operator.Services{Projects: store})
+	cj := openCoreJournal() // record lifecycle changes in the core journal, as a running core would
+	if cj != nil {
+		defer cj.Close()
+	}
+	return fn(cmd, &operator.Services{Projects: store, CoreJournal: logOf(cj)})
 }
 
 // isDialError reports whether err means nothing is listening (as opposed to an API error).

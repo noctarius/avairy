@@ -56,6 +56,9 @@ type Services struct {
 	// Projects is the project registry behind the lifecycle API (create/edit/archive/delete). nil
 	// disables project management.
 	Projects ProjectStore
+	// CoreJournal, if set, is core's project-independent journal: project lifecycle changes are
+	// recorded there (the audit trail) as well as in this console's project journal.
+	CoreJournal journal.Log
 	// ProjectOpen reports whether project id is core's primary project (the one the attached
 	// console shows and local agents work in); it can't be archived or deleted while core runs.
 	// Other projects are stopped by archiving. nil → none is.

@@ -211,12 +211,18 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	coreJournal := openCoreJournal()
+	if coreJournal != nil {
+		defer coreJournal.Close()
+	}
+
 	// An LLM-backed fresh look / dispatch picker needs a real agent family, so it's gated to -live or
 	// a control server (a -demo mock loop must not spend credits).
 	rs := newRuntimes(ctx, runtimeDeps{
 		store: projects, family: *family, model: *model, gateEdits: *gateEdits,
 		budget: *budget, agentBudget: *agentBudget, realAgents: *live || *advertise != "",
 		controlOn: *advertise != "", opToken: opToken, web: *web, httpLog: httpLog, localBase: localBase,
+		coreJournal: logOf(coreJournal),
 	})
 	defer rs.stopAll()
 	primary, err := rs.start(meta)

@@ -169,9 +169,6 @@ func (s *Services) DetachProject(id, agentID string) error {
 
 // journalProject records a lifecycle event so it shows up in the consoles and the audit trail.
 func (s *Services) journalProject(event string, m project.Meta, changed map[string]any) {
-	if s.Journal == nil {
-		return
-	}
 	rec := map[string]any{"event": event, "project": m.ID}
 	if m.Name != "" {
 		rec["name"] = m.Name
@@ -179,7 +176,12 @@ func (s *Services) journalProject(event string, m project.Meta, changed map[stri
 	if changed != nil {
 		rec["changed"] = changed
 	}
-	s.Journal.Append(journal.KindSystem, "human", rec)
+	if s.CoreJournal != nil {
+		s.CoreJournal.Append(journal.KindSystem, "human", rec)
+	}
+	if s.Journal != nil {
+		s.Journal.Append(journal.KindSystem, "human", rec)
+	}
 }
 
 // notifyProject runs the ProjectChanged hook, if any.
