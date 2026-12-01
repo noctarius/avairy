@@ -44,6 +44,7 @@ func nodeCommand() *cli.Command {
 				&cli.StringFlag{Name: "os", Value: runtime.GOOS, Usage: "node OS capability"},
 				&cli.StringFlag{Name: "workspace", Usage: "directory to sync (optional); with --project, the node's workspace root: project <id> syncs into <workspace>/<id>"},
 				&cli.StringSliceFlag{Name: "project", Usage: "project the agent works in (repeatable; one session each; the operator can attach more); default: core's primary project"},
+				&cli.IntFlag{Name: "max-active", Usage: "run at most this many of the node's agents at once (one per project session); further wakes wait for a slot. Needs --idle-sleep so busy-then-idle agents free their slot (0 = no cap)"},
 				&cli.StringSliceFlag{Name: "allow-project", Usage: "projects the operator may attach this node to (repeatable; default: any)"},
 				&cli.StringFlag{Name: "proxy", Value: "127.0.0.1:7800", Usage: "local MCP proxy listen address"},
 				&cli.DurationFlag{Name: "interval", Value: 2 * time.Second, Usage: "sync/heartbeat interval"},
@@ -106,6 +107,7 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 	idleSleep := ref(cmd.Duration("idle-sleep"))
 	projects := cmd.StringSlice("project")
 	allowProjects := cmd.StringSlice("allow-project")
+	maxActive := int(cmd.Int("max-active"))
 
 	// A join bundle supplies core URL + how to trust/authenticate in one string, overriding the
 	// individual flags (DESIGN.md §4). It carries either an enrollment token or an mTLS client cert.
@@ -137,6 +139,9 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 	// bundle supplied it (token join), default to --core; the local proxy appends /mcp.
 	if *coreMCP == "" {
 		*coreMCP = *core
+	}
+	if maxActive > 0 && *idleSleep == 0 {
+		return fmt.Errorf("--max-active needs --idle-sleep: an agent only frees its slot when it goes to sleep")
 	}
 	for _, p := range projects {
 		if !project.ValidID(p) {
@@ -182,6 +187,9 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 	cfg := nodeSessionConfig{
 		id: *id, coreMCP: *coreMCP, proxy: *proxy, interval: *interval, family: *family, model: *model,
 		effort: *effort, autoCompact: *autoCompact, role: *role, gateEdits: *gateEdits, idleSleep: *idleSleep,
+		// A node working in several projects starts each session's agent asleep, so only projects
+		// that actually get work spend a process (and tokens); --max-active caps how many run at once.
+		limits: spawnLimits{lazy: len(projects) > 0, slots: newAgentSlots(maxActive)},
 	}
 	ns := newNodeSessions(ctx, n, *ws, cfg)
 
@@ -229,6 +237,7 @@ type nodeSessionConfig struct {
 	role                  string
 	gateEdits             bool
 	idleSleep             time.Duration
+	limits                spawnLimits
 }
 
 // nodeSession is the node's agent working in one project: a project-scoped client, the synced
@@ -282,7 +291,7 @@ func (s *nodeSession) start(ctx context.Context, cfg nodeSessionConfig) error {
 	s.reconfigCh = make(chan control.ReconfigureCommand, 8)
 	s.compactCh = make(chan struct{}, 4)
 	s.clearCh = make(chan struct{}, 4)
-	return spawnAgent(ctx, s.n, cfg.family, cfg.id, cfg.role, cfg.model, cfg.effort, cfg.autoCompact, s.ws, cfg.proxy+s.prefix, s.mirrorDir, agent.SessionPersistent, cfg.gateEdits, cfg.idleSleep, s.reconfigCh, s.compactCh, s.clearCh)
+	return spawnAgent(ctx, s.n, cfg.family, cfg.id, cfg.role, cfg.model, cfg.effort, cfg.autoCompact, s.ws, cfg.proxy+s.prefix, s.mirrorDir, agent.SessionPersistent, cfg.gateEdits, cfg.idleSleep, s.reconfigCh, s.compactCh, s.clearCh, cfg.limits)
 }
 
 // loop syncs the session's dir both ways and heartbeats its project until ctx is cancelled.
@@ -472,7 +481,7 @@ func (m *nodeConsultMgr) apply(parent context.Context, cmd control.ConsultComman
 			fmt.Fprintln(os.Stderr, "consult workspace:", err)
 			return
 		}
-		if err := spawnAgent(cctx, m.n, fam, cmd.ID, nodeConsultRole, m.model, m.effort, 0, ws, proxyAddr, "", agent.SessionEphemeral, m.gateEdits, 0, nil, nil, nil); err != nil {
+		if err := spawnAgent(cctx, m.n, fam, cmd.ID, nodeConsultRole, m.model, m.effort, 0, ws, proxyAddr, "", agent.SessionEphemeral, m.gateEdits, 0, nil, nil, nil, spawnLimits{}); err != nil {
 			cancel()
 			fmt.Fprintln(os.Stderr, "consult spawn:", err)
 			return
@@ -514,7 +523,11 @@ func startConsultProxy(ctx context.Context, n *control.Node, coreMCP, id string,
 // respawns it on the next wake-worthy directed message (#28) — the node-side mirror of
 // internal/supervisor, over the HTTP pull/post transport instead of the in-process bus. A respawn
 // resumes the agent's session (so context survives sleep for families that support --resume).
-func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, model, effort string, autoCompact int, ws, proxy, mirrorDir string, mode agent.SessionMode, gateEdits bool, idle time.Duration, reconfig <-chan control.ReconfigureCommand, compact, clear <-chan struct{}) error {
+//
+// lim.lazy starts the agent asleep (the first wake-worthy message spawns it); lim.slots, if set,
+// caps how many of the node's agents run at once — a wake beyond the cap waits (messages kept) until
+// another session sleeps and frees its slot.
+func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, model, effort string, autoCompact int, ws, proxy, mirrorDir string, mode agent.SessionMode, gateEdits bool, idle time.Duration, reconfig <-chan control.ReconfigureCommand, compact, clear <-chan struct{}, lim spawnLimits) error {
 	if role == "" {
 		role = defaultRole
 	}
@@ -533,7 +546,7 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 	proxyURL := "http://127.0.0.1:" + pport + prefix + "/mcp"
 	gateURL := "http://127.0.0.1:" + pport + prefix + "/gate"
 
-	ad, err := buildAdapter(family, gateURL, gateDecider(n, agentID, gateEdits))
+	ad, err := nodeAdapter(family, gateURL, gateDecider(n, agentID, gateEdits))
 	if err != nil {
 		return err
 	}
@@ -627,17 +640,33 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 		var (
 			sess            agent.Session
 			sessCancel      context.CancelFunc
-			pendingReconfig bool // a reconfigure awaits the next idle boundary to respawn
-			pendingClear    bool // a session-clear awaits idle: respawn fresh (sessionFile already wiped)
+			pendingReconfig bool                   // a reconfigure awaits the next idle boundary to respawn
+			pendingClear    bool                   // a session-clear awaits idle: respawn fresh (sessionFile already wiped)
+			holdsSlot       bool                   // this session holds one of the node's --max-active slots
+			queued          []control.InboxMessage // wake-worthy messages waiting for a slot
 		)
+		releaseSlot := func() {
+			if holdsSlot {
+				lim.slots.release()
+				holdsSlot = false
+			}
+		}
+		defer releaseSlot()
 		wakeUp := func(wasAsleep bool) bool {
 			if sess != nil {
 				return true
+			}
+			if lim.slots != nil && !holdsSlot {
+				if !lim.slots.tryAcquire() {
+					return false // at the node's --max-active cap: wait for a slot
+				}
+				holdsSlot = true
 			}
 			sctx, sc := context.WithCancel(ctx)
 			s, err := spawn(sctx)
 			if err != nil {
 				sc()
+				releaseSlot()
 				fmt.Fprintln(os.Stderr, "avairy node: respawn agent:", err)
 				return false
 			}
@@ -655,6 +684,7 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 			sessCancel()
 			_ = sess.Close()
 			sess, sessCancel = nil, nil
+			releaseSlot()
 			mu.Lock()
 			working = false
 			mu.Unlock()
@@ -686,7 +716,25 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 			pendingReconfig = true // not live-applicable: respawn once idle (checked each tick)
 		}
 
-		wakeUp(false) // start awake
+		if lim.lazy || !wakeUp(false) { // start awake, unless lazy (or no slot free)
+			_ = n.PostEvents([]control.AgentEventReport{{AgentID: agentID, Type: control.EventAgentSleeping}})
+		}
+		// deliver dispatches a wake-worthy message as a turn, waking the agent first; false means
+		// there's no slot (or the spawn failed) and the message must wait.
+		deliver := func(m control.InboxMessage) bool {
+			if sess == nil && !wakeUp(true) {
+				return false
+			}
+			// Report the turn as starting the moment we dispatch, so the core journal (and both
+			// consoles) show "working" during the think gap before the agent's first event.
+			mu.Lock()
+			working = true
+			mu.Unlock()
+			_ = n.PostEvents([]control.AgentEventReport{{AgentID: agentID, Type: string(agent.EventTurnStart)}})
+			_ = sess.Send(ctx, bus.AnnotateDelivery(m.ID, bus.ToKind(m.ToKind), m.Body), agent.DeliverySteer)
+			touch()
+			return true
+		}
 		waker := bus.NewWaker()
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
@@ -699,6 +747,10 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 				}
 				return
 			case <-t.C:
+				// Messages that waited for a --max-active slot go first, in order.
+				for len(queued) > 0 && deliver(queued[0]) {
+					queued = queued[1:]
+				}
 				if msgs, err := n.PullInbox(agentID); err == nil {
 					for _, m := range msgs {
 						if m.Interrupt {
@@ -728,17 +780,16 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 						if !waker.Wake(m.From, bus.ToKind(m.ToKind), false, time.Now()) {
 							continue
 						}
-						if sess == nil && !wakeUp(true) {
+						if len(queued) > 0 || !deliver(m) {
+							if lim.slots != nil && sess == nil {
+								if len(queued) == 0 {
+									_ = n.PostEvents([]control.AgentEventReport{{AgentID: agentID, Type: control.EventAgentQueued, Text: "waiting for a free agent slot (node --max-active)"}})
+									fmt.Printf("agent %q queued — node at its --max-active limit\n", agentID)
+								}
+								queued = append(queued, m)
+							}
 							continue
 						}
-						// Report the turn as starting the moment we dispatch, so the core journal (and both
-						// consoles) show "working" during the think gap before the agent's first event.
-						mu.Lock()
-						working = true
-						mu.Unlock()
-						_ = n.PostEvents([]control.AgentEventReport{{AgentID: agentID, Type: string(agent.EventTurnStart)}})
-						_ = sess.Send(ctx, bus.AnnotateDelivery(m.ID, bus.ToKind(m.ToKind), m.Body), agent.DeliverySteer)
-						touch()
 					}
 				}
 				if idle > 0 && sess != nil {
@@ -799,6 +850,40 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 		}
 	}()
 	return nil
+}
+
+// nodeAdapter builds a node agent's family adapter; a variable so tests can drive a mock.
+var nodeAdapter = buildAdapter
+
+// spawnLimits are the node-wide constraints on spawning a session's agent.
+type spawnLimits struct {
+	lazy  bool        // start asleep: the first wake-worthy message spawns the agent
+	slots *agentSlots // caps concurrently running agents (nil → no cap)
+}
+
+// agentSlots is a node-wide cap on concurrently running agents (--max-active).
+type agentSlots struct {
+	ch chan struct{}
+}
+
+func newAgentSlots(n int) *agentSlots {
+	if n <= 0 {
+		return nil
+	}
+	return &agentSlots{ch: make(chan struct{}, n)}
+}
+
+func (s *agentSlots) tryAcquire() bool {
+	select {
+	case s.ch <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *agentSlots) release() {
+	<-s.ch
 }
 
 func buildAdapter(family, gateURL string, dec gating.Decider) (agent.Adapter, error) {

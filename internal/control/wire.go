@@ -84,6 +84,9 @@ type InboxPullResponse struct {
 const (
 	EventAgentSleeping = "sleeping"
 	EventAgentAwake    = "awake"
+	// EventAgentQueued reports that a message should wake the agent but the node is at its
+	// --max-active limit: the agent waits for a slot.
+	EventAgentQueued = "queued"
 	// EventReconfigured: the node applied a model/effort change; Text carries "model/effort". Core
 	// journals it as a "reconfigured" system event. Distinct from any agent.EventType.
 	EventReconfigured = "reconfigured"
