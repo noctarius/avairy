@@ -12,6 +12,7 @@ import (
 	"avairy/internal/control"
 	"avairy/internal/index"
 	"avairy/internal/journal"
+	"avairy/internal/project"
 	"avairy/internal/tui"
 )
 
@@ -55,9 +56,14 @@ type Services struct {
 	// Projects is the project registry behind the lifecycle API (create/edit/archive/delete). nil
 	// disables project management.
 	Projects ProjectStore
-	// ProjectOpen reports whether core is running project id; such a project can't be archived or
-	// deleted. nil → none is.
+	// ProjectOpen reports whether project id is core's primary project (the one the attached
+	// console shows and local agents work in); it can't be archived or deleted while core runs.
+	// Other projects are stopped by archiving. nil → none is.
 	ProjectOpen func(id string) bool
+	// ProjectChanged, if set, runs after a lifecycle change succeeds (event is the journaled
+	// project_* name) — core uses it to start a created/unarchived project and stop an
+	// archived/deleted one.
+	ProjectChanged func(event string, m project.Meta)
 }
 
 // Inject publishes a human message: target "" broadcasts, else it's an agent id. A leading "@<id> "
