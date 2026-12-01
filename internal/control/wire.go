@@ -18,6 +18,8 @@ const (
 	// PathNodeHeartbeat is the node-level heartbeat: liveness plus the node's current projects,
 	// independent of any project (a node may be attached to none).
 	PathNodeHeartbeat = "/node/heartbeat"
+	// PathCallResult is where a node posts the result of a NodeCall core made on it.
+	PathCallResult = "/calls/result"
 )
 
 // ApprovalRequest asks core to route a gated action to the human operator (DESIGN.md §7). The
@@ -130,7 +132,38 @@ type HeartbeatRequest struct {
 // HeartbeatResponse carries any operator directive for the node — currently the verdict on a held
 // startup conflict (item #21): "resync" (checksum-manifest reconcile) or "resolve" (write markers,
 // reconcile as usual). Empty when there's nothing to do. Delivered (and cleared) on heartbeat.
+// Node call operations: git work core asks a project's repo owner to do in its synced dir.
+const (
+	CallGitHistory = "git_history" // read-only log/show/diff/blame
+	CallGitCommit  = "git_commit"  // a signed commit (already approved by the operator)
+	CallGitBundle  = "git_bundle"  // an incremental bundle for node mirrors
+)
+
+// NodeCall is a request core makes of a node (delivered on the heartbeat), answered on
+// PathCallResult. Used to run git on a node that owns a project's repo.
+type NodeCall struct {
+	ID      string   `json:"id"`
+	Op      string   `json:"op"`
+	Mode    string   `json:"mode,omitempty"`  // git_history
+	Ref     string   `json:"ref,omitempty"`   // git_history
+	Path    string   `json:"path,omitempty"`  // git_history
+	Limit   int      `json:"limit,omitempty"` // git_history
+	Paths   []string `json:"paths,omitempty"` // git_commit
+	Message string   `json:"message,omitempty"`
+	Have    []string `json:"have,omitempty"` // git_bundle
+}
+
+// NodeCallResult answers a NodeCall: Output (history text / commit hash) or Bundle, or Error.
+type NodeCallResult struct {
+	ID     string `json:"id"`
+	Output string `json:"output,omitempty"`
+	Bundle []byte `json:"bundle,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
 type HeartbeatResponse struct {
+	// Calls are requests core makes of this node (git work for a project whose repo it owns).
+	Calls []NodeCall `json:"calls,omitempty"`
 	// Projects are the projects the node's agent is currently attached to (always sent, never null,
 	// by a core that knows projects): the node starts/stops sessions to match.
 	Projects  []string `json:"projects"`

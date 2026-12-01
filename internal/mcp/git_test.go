@@ -106,7 +106,7 @@ func TestGitToolsGatedCommit(t *testing.T) {
 
 	// Denied commit returns an error and doesn't commit.
 	allow = false
-	if err := os.WriteFile(filepath.Join(s.gitRepo.Dir, "b.txt"), []byte("x\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(s.gitRepo.(*git.Repo).Dir, "b.txt"), []byte("x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	res2, err := s.handleRequestCommit(asAgent("alice"), call(map[string]any{"message": "second"}))

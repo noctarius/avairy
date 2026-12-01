@@ -61,6 +61,7 @@ func projectCommand() *cli.Command {
 					&cli.StringFlag{Name: "description", Usage: "brief handed to the project's agent sessions"},
 					&cli.BoolFlag{Name: "init", Usage: "create <root>/<id> as an empty git repo"},
 					&cli.StringFlag{Name: "clone", Usage: "git clone this URL into <root>/<id> (with core's own git credentials)"},
+					&cli.StringFlag{Name: "owner", Usage: "no dir on core: this node holds the repo (it joins with --project <id> --own-repos); core keeps only the synced hub"},
 					&cli.StringFlag{Name: "path", Usage: "use this existing dir outside the workspace (on the core machine; relative paths resolve against this shell's dir)"},
 				),
 				Action: func(_ context.Context, cmd *cli.Command) error {
@@ -72,6 +73,7 @@ func projectCommand() *cli.Command {
 				Flags: append(operatorConnFlags(),
 					&cli.StringFlag{Name: "name", Usage: "new display name"},
 					&cli.StringFlag{Name: "description", Usage: "new description"},
+					&cli.StringFlag{Name: "owner", Usage: "hand a node-owned project's repo to another node"},
 				),
 				Action: func(_ context.Context, cmd *cli.Command) error {
 					return withProjectClient(cmd, setProject)
@@ -197,7 +199,10 @@ func listProjects(_ *cli.Command, c projectAPI) error {
 			state = "archived"
 		}
 		ws := m.Path
-		if ws == "" {
+		switch {
+		case m.Owner != "":
+			ws = "(on node " + m.Owner + ")"
+		case ws == "":
 			ws = "./" + m.ID
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", m.ID, m.DisplayName(), state, ws, m.Created.Local().Format("2006-01-02 15:04"))
@@ -221,7 +226,7 @@ func createProject(cmd *cli.Command, c projectAPI) error {
 	}
 	m, err := c.CreateProject(context.Background(), project.Spec{
 		ID: id, Name: cmd.String("name"), Description: cmd.String("description"),
-		Init: cmd.Bool("init"), Clone: cmd.String("clone"), Path: path,
+		Init: cmd.Bool("init"), Clone: cmd.String("clone"), Path: path, Owner: cmd.String("owner"),
 	})
 	if err != nil {
 		return err
@@ -242,8 +247,11 @@ func setProject(cmd *cli.Command, c projectAPI) error {
 	if cmd.IsSet("description") {
 		p.Description = ref(cmd.String("description"))
 	}
-	if p.Name == nil && p.Description == nil {
-		return fmt.Errorf("nothing to change: pass --name and/or --description")
+	if cmd.IsSet("owner") {
+		p.Owner = ref(cmd.String("owner"))
+	}
+	if p.Name == nil && p.Description == nil && p.Owner == nil {
+		return fmt.Errorf("nothing to change: pass --name, --description and/or --owner")
 	}
 	if _, err := c.UpdateProject(id, p); err != nil {
 		return err

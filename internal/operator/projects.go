@@ -85,6 +85,9 @@ func (s *Services) UpdateProject(id string, p project.Patch) (project.Meta, erro
 	if p.Description != nil {
 		changed["description"] = *p.Description
 	}
+	if p.Owner != nil {
+		changed["owner"] = *p.Owner
+	}
 	s.journalProject("project_updated", m, changed)
 	s.notifyProject("project_updated", m)
 	return m, nil

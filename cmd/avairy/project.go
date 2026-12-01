@@ -165,7 +165,9 @@ func openCoreProject(store *project.Store, m project.Meta) (*coreProject, error)
 		return nil, fmt.Errorf("%w: %s (unarchive it first)", project.ErrArchived, m.ID)
 	}
 	p := &coreProject{meta: m, dir: store.StateDir(m.ID), workDir: store.WorkDir(m)}
-	if fi, err := os.Stat(p.workDir); err != nil || !fi.IsDir() {
+	if m.Owner != "" {
+		// A node owns the repo: core keeps the hub only, there's no dir to check.
+	} else if fi, err := os.Stat(p.workDir); err != nil || !fi.IsDir() {
 		return nil, errors.Join(fmt.Errorf("project %s: dir %s is missing", m.ID, p.workDir), err)
 	}
 

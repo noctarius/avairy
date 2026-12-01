@@ -280,6 +280,7 @@ func (c *Core) Handler() http.Handler {
 	mux.Handle(PathBundle, c.auth((*Channel).handleBundle))
 	mux.Handle(PathManifest, c.auth((*Channel).handleManifest))
 	mux.HandleFunc(PathNodeHeartbeat, c.handleNodeHeartbeat)
+	mux.Handle(PathCallResult, c.auth((*Channel).handleCallResult))
 	return mux
 }
 

@@ -18,7 +18,6 @@ import (
 	"avairy/internal/board"
 	"avairy/internal/bus"
 	"avairy/internal/gating"
-	"avairy/internal/git"
 	"avairy/internal/journal"
 )
 
@@ -36,7 +35,7 @@ type Server struct {
 	jrnl       journal.Log
 
 	// Canonical git repo on core (DESIGN.md §9), wired by EnableGit. nil until enabled.
-	gitRepo    *git.Repo
+	gitRepo    GitRepo
 	gitApprove gating.Decider
 
 	// resolveConflict applies an agent's reconciled file as the next hub version (EnableConflicts).
