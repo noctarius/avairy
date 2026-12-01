@@ -42,7 +42,7 @@ func Connect(ctx context.Context, coreURL, token string, httpClient *http.Client
 		httpClient = http.DefaultClient
 	}
 	c := &Client{
-		base:  strings.TrimRight(coreURL, "/"),
+		base:  trimBase(coreURL),
 		token: token,
 		http:  httpClient,
 		jrnl:  journal.NewMemory(),
@@ -359,17 +359,33 @@ func (c *Client) get(path string, out any) error {
 }
 
 func (c *Client) post(path string, body, out any) error {
-	b, err := json.Marshal(body)
+	return c.send(http.MethodPost, path, body, out)
+}
+
+// send issues method on path with body JSON-encoded (none when body is nil) and decodes a 200
+// response into out.
+func (c *Client) send(method, path string, body, out any) error {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, c.base+path, rd)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost, c.base+path, bytes.NewReader(b))
-	if err != nil {
-		return err
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Content-Type", "application/json")
 	c.authHeader(req)
 	return c.do(req, out)
+}
+
+func trimBase(coreURL string) string {
+	return strings.TrimRight(coreURL, "/")
 }
 
 func (c *Client) do(req *http.Request, out any) error {
