@@ -767,6 +767,9 @@ type consultMgr struct {
 	// whether a node is live; both are needed for node-targeted consults.
 	ch         *control.Channel
 	nodeOnline func(nodeID string) bool
+	// scope suffixes consult ids ("-<project>" outside the primary project), keeping them unique
+	// across projects — core-local agents share one registry.
+	scope string
 
 	mu     sync.Mutex
 	cancel map[string]context.CancelFunc // id -> cancel (core-local consults only)
@@ -784,7 +787,7 @@ func (cm *consultMgr) Open(target, family string) (string, error) {
 	if target != "" && target != "core" {
 		return cm.openOnNode(target, fam)
 	}
-	id := cm.assignID("consult-core")
+	id := cm.assignID("consult-core" + cm.scope)
 	cctx, cancel := context.WithCancel(cm.ctx)
 	cm.mcpSrv.RegisterAgent(id, []string{"consult"}, map[string]string{"os": runtime.GOOS, "ephemeral": "true"})
 	if err := spawnLocalAgent(cctx, id, consultRole, agent.SessionEphemeral, fam, cm.model, cm.busURL, cm.b, cm.jrnl, cm.approvals, cm.gateEdits, 0); err != nil {
@@ -811,7 +814,7 @@ func (cm *consultMgr) openOnNode(node, family string) (string, error) {
 	if !cm.nodeOnline(node) {
 		return "", fmt.Errorf("node %q is not online", node)
 	}
-	id := cm.assignID("consult-" + node)
+	id := cm.assignID("consult-" + node + cm.scope)
 	cm.mcpSrv.RegisterAgent(id, []string{"consult"}, map[string]string{"ephemeral": "true"})
 	cm.ch.QueueConsult(node, control.ConsultCommand{ID: id, Action: "open", Family: family})
 	cm.mu.Lock()
