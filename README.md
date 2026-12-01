@@ -532,6 +532,7 @@ prints the full set; `avairy version` prints the build.
 | `--send <msg>`             | —        | One-shot: send to a local `alice`, print the journal, exit.                                                                             |
 | `--advertise <host>`       | —        | Host/IP remote nodes dial; setting it serves control + operator API + MCP bus (`/mcp`) on one port, bound `0.0.0.0`. Omit ⇒ local-only. |
 | `--advertise-port <port>`  | `7700`   | Port to bind (`0.0.0.0`) and advertise.                                                                                                 |
+| `--journal-retain <dur>` / `--journal-retain-mb <n>` | 0 (keep all) | Drop sealed journal history past this age / size per project (only history the board snapshot covers). Archive first with `avairy project export`. |
 | `--project <id>`           | last/only | Project to open (see `avairy project`).                                                                                                 |
 | `--workspace <dir>`        | —        | Project dir to open; registered as a new project (named after the dir) on first use. Seeded/synced into the canonical hub.              |
 | `--tls-auto`               | off      | **Recommended:** self-manage a CA and serve control + bus over TLS (enables mTLS).                                                      |

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -109,6 +110,8 @@ func coreFlags() []cli.Flag {
 		&cli.BoolFlag{Name: "web", Usage: "serve the browser operator console at /operator/ui"},
 		&cli.Float64Flag{Name: "budget", Usage: "fleet spend cap in USD: cross it and every agent is interrupted (0 = uncapped)"},
 		&cli.Float64Flag{Name: "agent-budget", Usage: "per-agent spend cap in USD (0 = uncapped)"},
+		&cli.DurationFlag{Name: "journal-retain", Usage: "drop sealed journal history older than this (e.g. 2160h = 90 days; 0 = keep all) — export a project first to archive it"},
+		&cli.IntFlag{Name: "journal-retain-mb", Usage: "keep at most this many MB of sealed journal history per project (oldest dropped first; 0 = no limit)"},
 		&cli.DurationFlag{Name: "idle-sleep", Usage: "park an idle core agent after this long quiet; the next directed message respawns it"},
 	}
 }
@@ -215,6 +218,13 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	if coreJournal != nil {
 		defer coreJournal.Close()
 	}
+	retention := journal.Retention{MaxAge: cmd.Duration("journal-retain"), MaxBytes: int64(cmd.Int("journal-retain-mb")) << 20}
+	if retention.Enabled() && coreJournal != nil {
+		// The core journal has no materialized view to rebuild, so any sealed segment may go.
+		go soonAndEvery(ctx, time.Minute, time.Hour, func() {
+			_, _ = journal.PruneSegments(filepath.Join(".avairy", "core"), retention, math.MaxUint64)
+		})
+	}
 
 	// An LLM-backed fresh look / dispatch picker needs a real agent family, so it's gated to -live or
 	// a control server (a -demo mock loop must not spend credits).
@@ -222,7 +232,7 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 		store: projects, family: *family, model: *model, gateEdits: *gateEdits,
 		budget: *budget, agentBudget: *agentBudget, realAgents: *live || *advertise != "",
 		controlOn: *advertise != "", opToken: opToken, web: *web, httpLog: httpLog, localBase: localBase,
-		coreJournal: logOf(coreJournal),
+		coreJournal: logOf(coreJournal), retention: retention,
 	})
 	defer rs.stopAll()
 	primary, err := rs.start(meta)

@@ -38,8 +38,9 @@ type runtimeDeps struct {
 	opToken     string // operator API token
 	web         bool   // serve the browser console
 	httpLog     *log.Logger
-	localBase   string      // http://127.0.0.1:<port>: the loopback bus + operator API
-	coreJournal journal.Log // core-wide audit trail (nil → not recorded)
+	localBase   string            // http://127.0.0.1:<port>: the loopback bus + operator API
+	coreJournal journal.Log       // core-wide audit trail (nil → not recorded)
+	retention   journal.Retention // how much sealed journal history projects keep (zero → all)
 }
 
 // projectRuntime is one running project on core: its state (coreProject) plus everything that
@@ -307,9 +308,12 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 	// so a restart replays only the tail after the snapshot instead of the whole journal (DESIGN.md
 	// §10). Persisted on a timer and on stop.
 	saveSnapshot := func() {
-		if err := board.SaveSnapshot(p.snapshotPath(), jrnl.Head(), bd, mcpSrv.Blackboard()); err != nil {
+		head := jrnl.Head()
+		if err := board.SaveSnapshot(p.snapshotPath(), head, bd, mcpSrv.Blackboard()); err != nil {
 			d.httpLog.Printf("avairy: project %s: persist snapshot: %v", id, err)
+			return
 		}
+		p.snapSeq.Store(head)
 	}
 	rt.cleanups = append(rt.cleanups, saveSnapshot)
 	go every(ctx, 30*time.Second, saveSnapshot)
@@ -317,13 +321,33 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 	// Queryable SQLite projection of the journal (DESIGN.md §10): search over message/agent content
 	// and a seq→segment map for locating old records in the cold archive. Fail-soft — the JSONL
 	// segments remain the source of truth, so a DB failure just disables querying.
-	if ix, err := index.Open(p.indexPath()); err != nil {
+	var ix *index.Index
+	if opened, err := index.Open(p.indexPath()); err != nil {
 		d.httpLog.Printf("avairy: project %s: open journal index (search disabled): %v", id, err)
 	} else {
+		ix = opened
 		svc.JournalIndex = ix
 		go ix.Run(ctx, p.dir, jrnl)
 		rt.cleanups = append(rt.cleanups, func() {
 			ix.Close()
+		})
+	}
+
+	// Journal retention: hourly, drop the oldest sealed segments past the configured age/size —
+	// only ones the board snapshot already covers, so a restart never needs them — and their rows
+	// in the search index.
+	if d.retention.Enabled() {
+		go soonAndEvery(ctx, time.Minute, time.Hour, func() {
+			pruned, err := journal.PruneSegments(p.dir, d.retention, p.snapSeq.Load())
+			if err != nil {
+				d.httpLog.Printf("avairy: project %s: prune journal: %v", id, err)
+			}
+			if pruned > 0 {
+				d.httpLog.Printf("avairy: project %s: pruned journal history up to seq %d", id, pruned)
+				if ix != nil {
+					_ = ix.Prune(pruned)
+				}
+			}
 		})
 	}
 
@@ -660,6 +684,18 @@ func rosterOf(mcpSrv *mcp.Server) func() []string {
 		}
 		return ids
 	}
+}
+
+// soonAndEvery runs fn once after first (so short-lived cores still do it) and then every interval,
+// until ctx is cancelled.
+func soonAndEvery(ctx context.Context, first, interval time.Duration, fn func()) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(first):
+	}
+	fn()
+	every(ctx, interval, fn)
 }
 
 // every runs fn on each tick of interval until ctx is cancelled.
