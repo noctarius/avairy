@@ -1,11 +1,14 @@
 package control
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"avairy/internal/journal"
 	"avairy/internal/workspace"
@@ -214,5 +217,47 @@ func TestAttachDetach(t *testing.T) {
 	}
 	if got, _ := api.Attachments(); strings.Join(got, ",") != "api" {
 		t.Fatalf("after removing web, attachments = %v", got)
+	}
+}
+
+// Core can call a node in a project and get its answer back; calls to a node that isn't live in
+// the project fail at once instead of hanging.
+func TestCallNode(t *testing.T) {
+	core := NewCore(workspace.NewHub(), journal.NewMemory())
+	core.SetPrimaryID("api")
+	web := NewChannel("web", workspace.NewHub(), journal.NewMemory())
+	core.AddChannel(web)
+	srv := httptest.NewServer(core.Handler())
+	defer srv.Close()
+	n := NewNode(srv.URL, "laptop")
+	if err := n.EnrollProjects(core.CurrentToken(), "darwin", nil, []string{"api"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := web.CallNode(context.Background(), "laptop", NodeCall{Op: CallGitHistory}); !errors.Is(err, ErrNodeOffline) {
+		t.Fatalf("call into a project the node isn't in err = %v", err)
+	}
+
+	api := n.ForProject("api")
+	go func() {
+		for i := 0; i < 50; i++ {
+			_ = api.Heartbeat()
+			for _, c := range api.TakeCalls() {
+				res := NodeCallResult{ID: c.ID, Output: "log for " + c.Ref}
+				if c.Op == CallGitCommit {
+					res = NodeCallResult{ID: c.ID, Error: "nothing to commit"}
+				}
+				_ = api.PostCallResult(res)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := core.CallNode(ctx, "laptop", NodeCall{Op: CallGitHistory, Ref: "HEAD~1"})
+	if err != nil || res.Output != "log for HEAD~1" {
+		t.Fatalf("history call = %+v, %v", res, err)
+	}
+	if _, err := core.CallNode(ctx, "laptop", NodeCall{Op: CallGitCommit, Message: "x"}); err == nil || err.Error() != "nothing to commit" {
+		t.Fatalf("commit call err = %v", err)
 	}
 }

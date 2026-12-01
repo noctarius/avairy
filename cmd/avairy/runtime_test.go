@@ -146,3 +146,34 @@ func journalMentions(j journal.Log, event string) bool {
 	}
 	return false
 }
+
+// A node-owned project runs on core without a project dir; while its owner is offline, git tools
+// say so instead of hanging.
+func TestOwnedProjectRuntime(t *testing.T) {
+	root := t.TempDir()
+	store, err := project.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	m, err := store.Create(ctx, project.Spec{ID: "api", Owner: "laptop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := newRuntimes(ctx, runtimeDeps{store: store, model: "haiku", controlOn: true, httpLog: log.New(io.Discard, "", 0)})
+	defer rs.stopAll()
+	rt, err := rs.start(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.svc.Commit == nil {
+		t.Fatal("no operator commit for an owned project")
+	}
+	_, err = rt.svc.Commit("x")
+	if err == nil || !strings.Contains(err.Error(), "laptop, which is offline") {
+		t.Fatalf("commit with the owner offline err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "api")); !os.IsNotExist(err) {
+		t.Fatal("an owned project got a dir on core")
+	}
+}

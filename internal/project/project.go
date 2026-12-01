@@ -87,7 +87,10 @@ type Meta struct {
 	Name        string `json:"name,omitempty"`        // human-readable display name
 	Description string `json:"description,omitempty"` // brief handed to the project's sessions
 	// Path is an external project dir (absolute). Empty means the project lives in <root>/<id>.
-	Path       string     `json:"path,omitempty"`
+	Path string `json:"path,omitempty"`
+	// Owner, when set, is the node holding the project's repo: core keeps no project dir, only
+	// the canonical hub, and git (history, commits, bundles) runs on the owner's synced dir.
+	Owner      string     `json:"owner,omitempty"`
 	Created    time.Time  `json:"created"`
 	Archived   bool       `json:"archived,omitempty"`
 	ArchivedAt *time.Time `json:"archived_at,omitempty"`
@@ -110,6 +113,7 @@ type Spec struct {
 	Init        bool   `json:"init,omitempty"`  // create <root>/<id> as an empty git repo
 	Clone       string `json:"clone,omitempty"` // git clone this URL into <root>/<id>
 	Path        string `json:"path,omitempty"`  // adopt this existing absolute dir outside the workspace
+	Owner       string `json:"owner,omitempty"` // no dir on core: node Owner holds the repo
 }
 
 // Store is the on-disk project registry of one workspace. It is safe for concurrent use.
@@ -155,8 +159,12 @@ func (s *Store) StateDir(id string) string {
 	return filepath.Join(s.state, id)
 }
 
-// WorkDir is project m's dir: its external Path, else <root>/<id>.
+// WorkDir is project m's dir: its external Path, else <root>/<id> — or "" for a project whose
+// repo a node owns (core has no dir for it).
 func (s *Store) WorkDir(m Meta) string {
+	if m.Owner != "" {
+		return ""
+	}
 	if m.Path != "" {
 		return m.Path
 	}
@@ -219,15 +227,25 @@ func (s *Store) Create(ctx context.Context, spec Spec) (Meta, error) {
 		return Meta{}, ErrInvalidID
 	}
 	modes := 0
-	for _, set := range []bool{spec.Init, spec.Clone != "", spec.Path != ""} {
+	for _, set := range []bool{spec.Init, spec.Clone != "", spec.Path != "", spec.Owner != ""} {
 		if set {
 			modes++
 		}
 	}
 	if modes > 1 {
-		return Meta{}, errors.New("choose at most one of init, clone and path")
+		return Meta{}, errors.New("choose at most one of init, clone, path and owner")
 	}
-	m := Meta{ID: spec.ID, Name: spec.Name, Description: spec.Description}
+	m := Meta{ID: spec.ID, Name: spec.Name, Description: spec.Description, Owner: spec.Owner}
+	if m.Owner != "" {
+		// The repo lives on the owner node; core keeps only the hub, so there's no dir to prepare.
+		if err := s.reserve(m.ID, ""); err != nil {
+			return Meta{}, err
+		}
+		defer s.release(m.ID)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.register(m)
+	}
 	if spec.Path != "" {
 		if !filepath.IsAbs(spec.Path) {
 			return Meta{}, fmt.Errorf("path %q must be absolute (a dir on the core machine)", spec.Path)
@@ -292,16 +310,20 @@ func (s *Store) reserve(id, dir string) error {
 	// repo it serves (project syncs always ignore .avairy). Any other dir containing the state dir
 	// can't.
 	stateRoot := filepath.Join(s.root, StateDirName)
+	if dir == "" {
+		s.pending[id] = dir // an owned project has no dir on core: nothing can overlap
+		return nil
+	}
 	if dir != s.root && overlaps(dir, stateRoot) {
 		return fmt.Errorf("%w: %s overlaps avairy's state dir %s", ErrOverlap, dir, stateRoot)
 	}
 	for _, other := range s.meta {
-		if od := s.WorkDir(other); overlaps(dir, od) {
+		if od := s.WorkDir(other); od != "" && overlaps(dir, od) {
 			return fmt.Errorf("%w: %s overlaps project %s (%s)", ErrOverlap, dir, other.ID, od)
 		}
 	}
 	for oid, od := range s.pending {
-		if overlaps(dir, od) {
+		if od != "" && overlaps(dir, od) {
 			return fmt.Errorf("%w: %s overlaps project %s being created", ErrOverlap, dir, oid)
 		}
 	}
@@ -333,6 +355,9 @@ func (s *Store) register(m Meta) (Meta, error) {
 type Patch struct {
 	Name        *string `json:"name,omitempty"`
 	Description *string `json:"description,omitempty"`
+	// Owner hands an owned project's repo to another node (only between nodes: a project with a
+	// dir on core keeps it).
+	Owner *string `json:"owner,omitempty"`
 }
 
 // Update applies p to project id and returns the result. Archived projects are read-only.
@@ -346,6 +371,15 @@ func (s *Store) Update(id string, p Patch) (Meta, error) {
 		}
 		if p.Description != nil {
 			m.Description = *p.Description
+		}
+		if p.Owner != nil {
+			switch {
+			case m.Owner == "":
+				return errors.New("this project's repo is on core; only a node-owned project can change owner")
+			case *p.Owner == "":
+				return errors.New("an owned project needs an owner")
+			}
+			m.Owner = *p.Owner
 		}
 		return nil
 	})
@@ -389,6 +423,9 @@ func (s *Store) Delete(ctx context.Context, id string, purgeDir, force bool) err
 	}
 	if purgeDir && m.Path != "" {
 		return fmt.Errorf("refusing to delete external project dir %s; remove it yourself", m.Path)
+	}
+	if purgeDir && m.Owner != "" {
+		return fmt.Errorf("project %s has no dir on core (its repo is on node %s)", id, m.Owner)
 	}
 	if purgeDir && !force {
 		unsaved, err := git.UnsavedWork(ctx, s.WorkDir(m))

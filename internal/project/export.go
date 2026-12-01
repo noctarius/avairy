@@ -53,6 +53,13 @@ func (s *Store) Export(ctx context.Context, id string, w io.Writer) error {
 		return err
 	}
 
+	if s.WorkDir(m) == "" {
+		// A node owns the repo: the export holds core's state (incl. the hub's current tree) only.
+		if err := tw.Close(); err != nil {
+			return err
+		}
+		return gz.Close()
+	}
 	tmp, err := os.MkdirTemp("", "avairy-export-")
 	if err != nil {
 		return err

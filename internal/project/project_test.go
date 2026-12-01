@@ -358,3 +358,45 @@ func TestExport(t *testing.T) {
 		t.Errorf("export includes the derived index: %s", got)
 	}
 }
+
+// A node-owned project has no dir on core, can change owner between nodes, and can't be purged.
+func TestOwnedProject(t *testing.T) {
+	ctx := context.Background()
+	s := mustOpen(t, t.TempDir())
+	if _, err := s.Create(ctx, Spec{ID: "api", Owner: "laptop", Init: true}); err == nil {
+		t.Fatal("owner combined with init accepted")
+	}
+	m, err := s.Create(ctx, Spec{ID: "api", Owner: "laptop"})
+	if err != nil || m.Owner != "laptop" || s.WorkDir(m) != "" {
+		t.Fatalf("owned create = %+v (dir %q), %v", m, s.WorkDir(m), err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), "api")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("an owned project got a dir on core")
+	}
+	other := "desktop"
+	if m, err = s.Update("api", Patch{Owner: &other}); err != nil || m.Owner != "desktop" {
+		t.Fatalf("change owner = %+v, %v", m, err)
+	}
+	if err := os.Mkdir(filepath.Join(s.Root(), "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, Spec{ID: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update("web", Patch{Owner: &other}); err == nil {
+		t.Fatal("a core-dir project was handed to a node")
+	}
+	var buf bytes.Buffer
+	if err := s.Export(ctx, "api", &buf); err != nil {
+		t.Fatalf("export of an owned project: %v", err)
+	}
+	if _, err := s.Archive("api"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, "api", true, true); err == nil {
+		t.Fatal("purging an owned project's (non-existent) dir succeeded")
+	}
+	if err := s.Delete(ctx, "api", false, false); err != nil {
+		t.Fatal(err)
+	}
+}

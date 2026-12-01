@@ -44,6 +44,7 @@ func nodeCommand() *cli.Command {
 				&cli.StringFlag{Name: "os", Value: runtime.GOOS, Usage: "node OS capability"},
 				&cli.StringFlag{Name: "workspace", Usage: "directory to sync (optional); with --project, the node's workspace root: project <id> syncs into <workspace>/<id>"},
 				&cli.StringSliceFlag{Name: "project", Usage: "project the agent works in (repeatable; one session each; the operator can attach more); default: core's primary project"},
+				&cli.BoolFlag{Name: "own-repos", Usage: "let core run git (history, signed commits, bundles) in this node's project dirs, for projects whose repo this node owns (`avairy project create <id> --owner <node>`)"},
 				&cli.IntFlag{Name: "max-active", Usage: "run at most this many of the node's agents at once (one per project session); further wakes wait for a slot. Needs --idle-sleep so busy-then-idle agents free their slot (0 = no cap)"},
 				&cli.StringSliceFlag{Name: "allow-project", Usage: "projects the operator may attach this node to (repeatable; default: any)"},
 				&cli.StringFlag{Name: "proxy", Value: "127.0.0.1:7800", Usage: "local MCP proxy listen address"},
@@ -108,6 +109,7 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 	projects := cmd.StringSlice("project")
 	allowProjects := cmd.StringSlice("allow-project")
 	maxActive := int(cmd.Int("max-active"))
+	ownRepos := cmd.Bool("own-repos")
 
 	// A join bundle supplies core URL + how to trust/authenticate in one string, overriding the
 	// individual flags (DESIGN.md §4). It carries either an enrollment token or an mTLS client cert.
@@ -189,7 +191,8 @@ func runNodeJoin(_ context.Context, cmd *cli.Command) error {
 		effort: *effort, autoCompact: *autoCompact, role: *role, gateEdits: *gateEdits, idleSleep: *idleSleep,
 		// A node working in several projects starts each session's agent asleep, so only projects
 		// that actually get work spend a process (and tokens); --max-active caps how many run at once.
-		limits: spawnLimits{lazy: len(projects) > 0, slots: newAgentSlots(maxActive)},
+		limits:   spawnLimits{lazy: len(projects) > 0, slots: newAgentSlots(maxActive)},
+		ownRepos: ownRepos,
 	}
 	ns := newNodeSessions(ctx, n, *ws, cfg)
 
@@ -238,6 +241,7 @@ type nodeSessionConfig struct {
 	gateEdits             bool
 	idleSleep             time.Duration
 	limits                spawnLimits
+	ownRepos              bool // run core's git calls for projects this node owns
 }
 
 // nodeSession is the node's agent working in one project: a project-scoped client, the synced
@@ -294,6 +298,47 @@ func (s *nodeSession) start(ctx context.Context, cfg nodeSessionConfig) error {
 	return spawnAgent(ctx, s.n, cfg.family, cfg.id, cfg.role, cfg.model, cfg.effort, cfg.autoCompact, s.ws, cfg.proxy+s.prefix, s.mirrorDir, agent.SessionPersistent, cfg.gateEdits, cfg.idleSleep, s.reconfigCh, s.compactCh, s.clearCh, cfg.limits)
 }
 
+// handleCall runs a NodeCall core made of this session — git on the project's repo, which this node
+// owns — in the synced project dir, and posts the result. Refused unless the node runs with
+// --own-repos.
+func (s *nodeSession) handleCall(ctx context.Context, c control.NodeCall, allowed bool) {
+	res := control.NodeCallResult{ID: c.ID}
+	defer func() {
+		if err := s.n.PostCallResult(res); err != nil {
+			fmt.Fprintln(os.Stderr, "post call result"+s.label()+":", err)
+		}
+	}()
+	if !allowed {
+		res.Error = "this node doesn't run git for core (start it with --own-repos to own a project's repo)"
+		return
+	}
+	if s.ws == "" {
+		res.Error = "this node has no synced dir for the project (start it with --workspace)"
+		return
+	}
+	repo, err := git.Open(ctx, s.ws, true) // commits are signed with this machine's git signing key
+	if err != nil {
+		res.Error = err.Error()
+		return
+	}
+	switch c.Op {
+	case control.CallGitHistory:
+		res.Output, err = repo.History(ctx, git.HistoryMode(c.Mode), c.Ref, c.Path, c.Limit)
+	case control.CallGitCommit:
+		res.Output, err = repo.Commit(ctx, c.Paths, c.Message)
+		if err == nil {
+			fmt.Printf("committed %s%s: %s\n", res.Output, s.label(), c.Message)
+		}
+	case control.CallGitBundle:
+		res.Bundle, err = repo.Bundle(ctx, c.Have)
+	default:
+		err = fmt.Errorf("unknown call %q", c.Op)
+	}
+	if err != nil {
+		res.Error = err.Error()
+	}
+}
+
 // loop syncs the session's dir both ways and heartbeats its project until ctx is cancelled.
 func (s *nodeSession) loop(ctx context.Context, cfg nodeSessionConfig) {
 	n, ws := s.n, s.ws
@@ -347,6 +392,10 @@ func (s *nodeSession) loop(ctx context.Context, cfg nodeSessionConfig) {
 				if err := n.ApplyUnlocks(ws, u); err != nil {
 					fmt.Fprintln(os.Stderr, "apply unlocks:", err)
 				}
+			}
+			// Git work core asks of the project's repo owner (history, commits, bundles).
+			for _, c := range n.TakeCalls() {
+				go s.handleCall(ctx, c, cfg.ownRepos)
 			}
 			// Operator-spawned ephemeral consults targeted at this node (#24).
 			for _, c := range n.TakeConsults() {

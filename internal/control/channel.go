@@ -3,9 +3,11 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -65,8 +67,11 @@ type Channel struct {
 	unlocks    map[string][]string         // nodeID -> paths resolved via resolve_conflict to unlock (#22)
 	consults   map[string][]ConsultCommand // nodeID -> queued open/close consult commands (#24)
 	reconfigs  map[string][]ReconfigureCommand
-	compacts   map[string]bool // nodeID -> a pending "compact now" for its agent
-	clears     map[string]bool // nodeID -> a pending "clear session + respawn fresh"
+	compacts   map[string]bool                // nodeID -> a pending "compact now" for its agent
+	clears     map[string]bool                // nodeID -> a pending "clear session + respawn fresh"
+	calls      map[string][]NodeCall          // nodeID -> calls awaiting delivery
+	waiters    map[string]chan NodeCallResult // call id -> its caller
+	callSeq    uint64
 }
 
 // NewChannel returns project id's channel, backed by hub and journaling to jrnl.
@@ -85,7 +90,58 @@ func NewChannel(id string, hub *workspace.Hub, jrnl journal.Log) *Channel {
 		reconfigs:  make(map[string][]ReconfigureCommand),
 		compacts:   make(map[string]bool),
 		clears:     make(map[string]bool),
+		calls:      make(map[string][]NodeCall),
+		waiters:    make(map[string]chan NodeCallResult),
 	}
+}
+
+// ErrNodeOffline is returned by CallNode when the node isn't enrolled, live and in the project.
+var ErrNodeOffline = errors.New("node is offline")
+
+// CallNode asks nodeID to perform call in this project and waits for its result (or ctx). The call
+// rides the node's next project heartbeat, so it takes up to one heartbeat interval to start.
+func (ch *Channel) CallNode(ctx context.Context, nodeID string, call NodeCall) (NodeCallResult, error) {
+	if ch.core == nil || !ch.core.NodeOnline(nodeID) || !slices.Contains(ch.core.nodeProjects(nodeID), ch.ID) {
+		return NodeCallResult{}, fmt.Errorf("%w: %s (not live in project %s)", ErrNodeOffline, nodeID, ch.ID)
+	}
+	ch.mu.Lock()
+	ch.callSeq++
+	call.ID = fmt.Sprintf("call%d", ch.callSeq)
+	wait := make(chan NodeCallResult, 1)
+	ch.waiters[call.ID] = wait
+	ch.calls[nodeID] = append(ch.calls[nodeID], call)
+	ch.mu.Unlock()
+	defer func() {
+		ch.mu.Lock()
+		delete(ch.waiters, call.ID)
+		ch.mu.Unlock()
+	}()
+	select {
+	case res := <-wait:
+		if res.Error != "" {
+			return res, errors.New(res.Error)
+		}
+		return res, nil
+	case <-ctx.Done():
+		return NodeCallResult{}, ctx.Err()
+	}
+}
+
+func (ch *Channel) handleCallResult(_ string, w http.ResponseWriter, r *http.Request) {
+	var res NodeCallResult
+	if !readJSON(w, r, &res) {
+		return
+	}
+	ch.mu.Lock()
+	wait := ch.waiters[res.ID]
+	ch.mu.Unlock()
+	if wait != nil {
+		select {
+		case wait <- res:
+		default:
+		}
+	}
+	writeJSON(w, map[string]bool{"ok": true})
 }
 
 // QueueReconfigure queues a model/effort change for a node's agent; delivered on the next heartbeat.
@@ -286,12 +342,14 @@ func (ch *Channel) handleHeartbeat(nodeID string, w http.ResponseWriter, r *http
 	delete(ch.compacts, nodeID)
 	clear := ch.clears[nodeID]
 	delete(ch.clears, nodeID)
+	calls := ch.calls[nodeID]
+	delete(ch.calls, nodeID)
 	ch.mu.Unlock()
 	projects := []string{}
 	if ch.core != nil {
 		projects = ch.core.nodeProjects(nodeID)
 	}
-	writeJSON(w, HeartbeatResponse{Projects: projects, Directive: dir, Unlock: unlock, Consults: consults, Reconfigures: reconfigs, Compact: compact, ClearSession: clear})
+	writeJSON(w, HeartbeatResponse{Calls: calls, Projects: projects, Directive: dir, Unlock: unlock, Consults: consults, Reconfigures: reconfigs, Compact: compact, ClearSession: clear})
 }
 
 func (ch *Channel) handlePush(nodeID string, w http.ResponseWriter, r *http.Request) {

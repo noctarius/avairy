@@ -195,6 +195,13 @@ other projects (`+web,docs`). Project lifecycle and node attach/detach/enroll ev
 a core-wide journal under `.avairy/core/`. A node's agent works in the projects named by `--project`
 (repeatable; one session each) — see [`avairy node join`](#avairy-node-join-the-agent-daemon--one-per-agent).
 
+**Server-only / node-owned repos.** `avairy project create api --owner laptop` keeps no project dir
+on core — only the synced hub (contents in a compressed, content-addressed blob store) and the
+journals. The owner node (`avairy node join --project api --own-repos …`) holds the repo: its first
+sync seeds the hub, and `git_history`, `request_commit`/`/commit` (signed with the owner's key) and
+mirror bundles run there. While the owner is offline, sync and messaging continue; git is
+unavailable. Hand a project to another node with `avairy project set api --owner <node>`.
+
 `--workspace <dir>` still works: it opens the project living in that dir, registering it on first
 use. An existing pre-projects `.avairy/` is adopted automatically on first start — when core ran
 inside a git repo, that repo becomes a single-project workspace.
@@ -553,6 +560,7 @@ plus a join for `tui connect`. (Both take `--advertise-port` to override the def
 | `--os <name>`                         | host OS          | OS capability this node advertises.                                                   |
 | `--workspace <dir>`                   | —                | Local dir synced to/from the canonical workspace; with `--project`, the node's workspace root (project `<id>` syncs into `<dir>/<id>`). |
 | `--project <id>`                      | core's primary   | Project the agent works in; repeat for several (one session each, one proxy port: `/p/<id>/mcp`). The operator can attach/detach more at runtime (`avairy project attach`). |
+| `--own-repos`                         | off              | Let core run git (history, signed commits, bundles) here for projects this node owns. |
 | `--allow-project <id>`                | any              | Projects the operator may attach this node to (repeatable).                          |
 | `--max-active <n>`                    | 0 (no cap)       | Run at most n of the node's agents at once; more wakes wait for a slot. Needs `--idle-sleep`. With `--project`, sessions start asleep and spawn on their first message. |
 | `--proxy <addr>`                      | `127.0.0.1:7800` | Local MCP proxy listen address the agent connects to.                                 |
@@ -582,7 +590,7 @@ Run in the workspace root. Uses the core running there, else edits the workspace
 | Command                                                   | What it does                                                                            |
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------|
 | `list`                                                    | List projects with state and dir.                                                       |
-| `create <id> [--init \| --clone <url> \| --path <dir>]`    | Register a project: new empty repo, a clone, an external dir, or adopt `./<id>`.        |
+| `create <id> [--init \| --clone <url> \| --path <dir> \| --owner <node>]` | Register a project: new empty repo, a clone, an external dir, adopt `./<id>`, or no dir on core (the repo is on node `<node>`). |
 | `set <id> [--name …] [--description …]`                   | Edit display name / description.                                                        |
 | `archive <id>` / `unarchive <id>`                         | Make a project read-only and back (the open one can't be archived).                     |
 | `attach <id> <node>` / `detach <id> <node>`               | Add/remove a project for a node's agent (needs `--advertise`; the node joined with `--project`). |

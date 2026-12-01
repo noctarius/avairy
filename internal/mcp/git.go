@@ -11,11 +11,25 @@ import (
 	"avairy/internal/journal"
 )
 
-// EnableGit wires the canonical core repo into the bus so agents can read history (any agent)
-// and request commits (gated, signed, executed here — DESIGN.md §9). approve routes a commit
-// request to the operator; nil means commits are refused (no approver = fail closed). Call
-// once, before serving, when core has a workspace that is a git repo.
-func (s *Server) EnableGit(repo *git.Repo, approve gating.Decider) {
+// GitRepo is the canonical repo the git tools work on: core's own (*git.Repo), or one a node owns,
+// reached over the control channel.
+type GitRepo interface {
+	History(ctx context.Context, mode git.HistoryMode, ref, path string, limit int) (string, error)
+	Commit(ctx context.Context, paths []string, message string) (string, error)
+}
+
+// gitWorktrees is the part of a repo core can cut scratch worktrees from (only core's own).
+type gitWorktrees interface {
+	AddWorktree(ctx context.Context, ref string) (git.Worktree, error)
+	ListWorktrees() []git.Worktree
+	RemoveWorktree(ctx context.Context, id string) error
+}
+
+// EnableGit wires the canonical repo into the bus so agents can read history (any agent) and
+// request commits (gated, signed, executed where the repo lives — DESIGN.md §9). approve routes a
+// commit request to the operator; nil means commits are refused (no approver = fail closed). Call
+// once, before serving, when the project's workspace is a git repo.
+func (s *Server) EnableGit(repo GitRepo, approve gating.Decider) {
 	s.gitRepo = repo
 	s.gitApprove = approve
 	s.registerGitHistory()
@@ -110,25 +124,26 @@ func (s *Server) registerWorktree() {
 }
 
 func (s *Server) handleWorktree(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
-	if s.gitRepo == nil {
-		return mcpgo.NewToolResultError("scratch_worktree: no canonical repo on core"), nil
+	wts, ok := s.gitRepo.(gitWorktrees)
+	if !ok {
+		return mcpgo.NewToolResultError("scratch_worktree: no canonical repo on core (a node owns it) — scratch worktrees are cut on your own node"), nil
 	}
 	switch req.GetString("action", "") {
 	case "create":
-		wt, err := s.gitRepo.AddWorktree(ctx, req.GetString("ref", ""))
+		wt, err := wts.AddWorktree(ctx, req.GetString("ref", ""))
 		if err != nil {
 			return mcpgo.NewToolResultError(err.Error()), nil
 		}
 		s.jrnl.Append(journal.KindSystem, agentFromContext(ctx), map[string]any{"event": "worktree_create", "id": wt.ID, "ref": wt.Ref})
 		return jsonResult(wt)
 	case "list":
-		return jsonResult(s.gitRepo.ListWorktrees())
+		return jsonResult(wts.ListWorktrees())
 	case "remove":
 		id := req.GetString("id", "")
 		if id == "" {
 			return mcpgo.NewToolResultError("scratch_worktree: 'id' is required to remove"), nil
 		}
-		if err := s.gitRepo.RemoveWorktree(ctx, id); err != nil {
+		if err := wts.RemoveWorktree(ctx, id); err != nil {
 			return mcpgo.NewToolResultError(err.Error()), nil
 		}
 		s.jrnl.Append(journal.KindSystem, agentFromContext(ctx), map[string]any{"event": "worktree_remove", "id": id})

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"avairy/internal/board"
 	"avairy/internal/bus"
 	"avairy/internal/control"
+	"avairy/internal/git"
 	"avairy/internal/index"
 	"avairy/internal/journal"
 	"avairy/internal/mcp"
@@ -385,13 +387,30 @@ func (rs *runtimes) wireControl(rt *projectRuntime) {
 		}
 	})
 
-	// Seed the canonical hub from the project dir (synced both ways) and, if it's a git repo, wire
-	// history/commit/bundle.
-	commitFn, bundleFn, seedCleanup := setupSeedWorkspace(ctx, mcpSrv, hub, rt.workDir, rt.conflicts, rt.approvals, jrnl)
-	rt.cleanups = append(rt.cleanups, seedCleanup)
-	rt.svc.Commit = commitFn // operator /commit over the API/TUI (nil when no git repo)
-
 	ch := control.NewChannel(id, hub, jrnl)
+	var bundleFn func(context.Context, []string) ([]byte, error)
+	if rt.meta.Owner != "" {
+		// A node owns the repo: no dir on core to seed from; the hub is filled by the owner's first
+		// sync, and git (history, commits, mirror bundles) runs on the owner over the channel.
+		owner := &ownerRepo{store: d.store, id: id, ch: ch}
+		mcpSrv.EnableGit(owner, gitApprover(rt.approvals))
+		rt.svc.Commit = func(message string) (string, error) {
+			hash, err := owner.Commit(context.Background(), nil, message)
+			if err == nil {
+				jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "git_commit", "hash": hash, "message": message, "owner": owner.owner()})
+			}
+			return hash, err
+		}
+		bundleFn = owner.bundle
+	} else {
+		// Seed the canonical hub from the project dir (synced both ways) and, if it's a git repo,
+		// wire history/commit/bundle.
+		var commitFn func(string) (string, error)
+		var seedCleanup func()
+		commitFn, bundleFn, seedCleanup = setupSeedWorkspace(ctx, mcpSrv, hub, rt.workDir, rt.conflicts, rt.approvals, jrnl)
+		rt.cleanups = append(rt.cleanups, seedCleanup)
+		rt.svc.Commit = commitFn // operator /commit over the API/TUI (nil when no git repo)
+	}
 	rt.channel = ch
 	ch.Approvals = rt.approvals // one broker feeds both node agents and the operator TUI
 	ch.Bundle = bundleFn        // serve the repo as a bundle for node mirrors (nil if no repo)
@@ -442,7 +461,56 @@ func (rs *runtimes) wireControl(rt *projectRuntime) {
 	} else {
 		rs.core.AddChannel(ch)
 	}
+	core := rs.core
 	rs.mu.Unlock()
+	// The owner works in its project: attach it if it's already connected (else it attaches by
+	// joining with --project, or the operator attaches it later).
+	if rt.meta.Owner != "" {
+		_ = core.Attach(rt.meta.Owner, id)
+	}
+}
+
+// ownerCallTimeout bounds a git call to a project's owner node (a commit may wait on signing).
+const ownerCallTimeout = 2 * time.Minute
+
+// ownerRepo is a project's canonical repo held by its owner node: history, commits and mirror
+// bundles run there, over the project's control channel. The owner is read from the registry on
+// every call, so a hand-over takes effect at once.
+type ownerRepo struct {
+	store *project.Store
+	id    string
+	ch    *control.Channel
+}
+
+func (o *ownerRepo) owner() string {
+	m, _ := o.store.Get(o.id)
+	return m.Owner
+}
+
+func (o *ownerRepo) call(ctx context.Context, c control.NodeCall) (control.NodeCallResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, ownerCallTimeout)
+	defer cancel()
+	owner := o.owner()
+	res, err := o.ch.CallNode(ctx, owner, c)
+	if errors.Is(err, control.ErrNodeOffline) {
+		return res, fmt.Errorf("project %s's repo is on node %s, which is offline — history and commits are unavailable until it's back", o.id, owner)
+	}
+	return res, err
+}
+
+func (o *ownerRepo) History(ctx context.Context, mode git.HistoryMode, ref, path string, limit int) (string, error) {
+	res, err := o.call(ctx, control.NodeCall{Op: control.CallGitHistory, Mode: string(mode), Ref: ref, Path: path, Limit: limit})
+	return res.Output, err
+}
+
+func (o *ownerRepo) Commit(ctx context.Context, paths []string, message string) (string, error) {
+	res, err := o.call(ctx, control.NodeCall{Op: control.CallGitCommit, Paths: paths, Message: message})
+	return res.Output, err
+}
+
+func (o *ownerRepo) bundle(ctx context.Context, have []string) ([]byte, error) {
+	res, err := o.call(ctx, control.NodeCall{Op: control.CallGitBundle, Have: have})
+	return res.Bundle, err
 }
 
 // agentProjects maps each agent-driving node to the projects it works in.

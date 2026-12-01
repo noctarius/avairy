@@ -51,6 +51,7 @@ type Node struct {
 	reconfigs   []ReconfigureCommand // model/effort changes from core; TakeReconfigures drains
 	compact     bool             // a pending "compact your agent's context" from core; TakeCompact drains
 	clearSess   bool             // a pending "clear session + respawn fresh" from core; TakeClearSession drains
+	calls       []NodeCall       // requests core made of this node (TakeCalls drains)
 }
 
 // enrollment is a node's identity at core: its credentials and current session token. One node
@@ -165,6 +166,11 @@ func (n *Node) Heartbeat() error {
 		n.en.attached, n.en.attachedKnown = resp.Projects, true
 		n.en.mu.Unlock()
 	}
+	if len(resp.Calls) > 0 {
+		n.mu.Lock()
+		n.calls = append(n.calls, resp.Calls...)
+		n.mu.Unlock()
+	}
 	if resp.Directive != "" || len(resp.Unlock) > 0 || len(resp.Consults) > 0 || len(resp.Reconfigures) > 0 || resp.Compact || resp.ClearSession {
 		n.mu.Lock()
 		if resp.Directive != "" {
@@ -197,6 +203,20 @@ func (n *Node) NodeHeartbeat() error {
 		n.en.mu.Unlock()
 	}
 	return nil
+}
+
+// TakeCalls returns and clears the requests core made of this node (see NodeCall).
+func (n *Node) TakeCalls() []NodeCall {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c := n.calls
+	n.calls = nil
+	return c
+}
+
+// PostCallResult answers a NodeCall.
+func (n *Node) PostCallResult(res NodeCallResult) error {
+	return n.post(PathCallResult, n.sess(), res, nil)
 }
 
 // TakeConsults returns and clears the open/close consult commands from core (#24).
