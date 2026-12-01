@@ -147,3 +147,72 @@ func journalHas(j *journal.Memory, text string) bool {
 	}
 	return false
 }
+
+// The operator attaches/detaches a node's agent to projects at runtime; the node learns its current
+// projects on every heartbeat, and its allowlist is honored.
+func TestAttachDetach(t *testing.T) {
+	core := NewCore(workspace.NewHub(), journal.NewMemory())
+	core.SetPrimaryID("api")
+	webJ := journal.NewMemory()
+	web := NewChannel("web", workspace.NewHub(), webJ)
+	core.AddChannel(web)
+	core.AddChannel(NewChannel("docs", workspace.NewHub(), journal.NewMemory()))
+	var onWeb []string
+	web.OnEnroll = func(id string, _ map[string]string) {
+		onWeb = append(onWeb, id)
+	}
+	srv := httptest.NewServer(core.Handler())
+	defer srv.Close()
+
+	legacy := NewNode(srv.URL, "old")
+	if err := legacy.Enroll(core.CurrentToken(), "linux", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.Attach("old", "web"); err == nil || !strings.Contains(err.Error(), "without --project") {
+		t.Fatalf("attaching a single-dir node err = %v", err)
+	}
+
+	n := NewNode(srv.URL, "box")
+	n.SetAllowProjects([]string{"api", "web"})
+	if err := n.EnrollProjects(core.CurrentToken(), "linux", nil, []string{"api"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.Attach("box", "docs"); err == nil || !strings.Contains(err.Error(), "doesn't allow") {
+		t.Fatalf("attach outside the allowlist err = %v", err)
+	}
+	if err := core.Attach("box", "web"); err != nil {
+		t.Fatal(err)
+	}
+	if len(onWeb) != 1 || !journalHas(webJ, "node_attached") {
+		t.Fatalf("attach didn't register on web's bus (%v) or journal it", onWeb)
+	}
+	api := n.ForProject("api")
+	if err := api.Heartbeat(); err != nil {
+		t.Fatal(err)
+	}
+	if got, known := api.Attachments(); !known || strings.Join(got, ",") != "api,web" {
+		t.Fatalf("attachments = %v (known %v), want api,web", got, known)
+	}
+	// The web client may now talk to web.
+	if err := n.ForProject("web").Heartbeat(); err != nil {
+		t.Fatalf("attached project refused: %v", err)
+	}
+
+	if err := core.Detach("box", "web"); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.ForProject("web").Heartbeat(); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("detached project still reachable: %v", err)
+	}
+	// Removing a project's channel (archive) detaches its nodes too.
+	if err := core.Attach("box", "web"); err != nil {
+		t.Fatal(err)
+	}
+	core.RemoveChannel("web")
+	if err := api.Heartbeat(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := api.Attachments(); strings.Join(got, ",") != "api" {
+		t.Fatalf("after removing web, attachments = %v", got)
+	}
+}

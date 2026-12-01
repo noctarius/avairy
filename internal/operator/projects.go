@@ -18,6 +18,8 @@ import (
 //	POST   /operator/projects/{id}/archive     archive
 //	POST   /operator/projects/{id}/unarchive   unarchive
 //	DELETE /operator/projects/{id}[?purge=1]   delete an archived project (purge: also its dir)
+//	POST   /operator/projects/{id}/attach      attach a node's agent   (body: {"agent": "<node id>"})
+//	POST   /operator/projects/{id}/detach      detach a node's agent   (body: {"agent": "<node id>"})
 const PathProjects = "/operator/projects"
 
 // ProjectStore is the registry behind the project lifecycle; *project.Store implements it.
@@ -131,6 +133,26 @@ func (s *Services) DeleteProject(id string, purgeDir bool) error {
 	return nil
 }
 
+// ErrNoNodes is returned for attach/detach on a core that doesn't serve the node control API.
+var ErrNoNodes = errors.New("attach/detach needs nodes: start core with --advertise")
+
+// AttachProject attaches node agent agentID to project id: its agent joins the project's bus and the
+// node starts a session for it.
+func (s *Services) AttachProject(id, agentID string) error {
+	if s.AttachAgent == nil {
+		return ErrNoNodes
+	}
+	return s.AttachAgent(agentID, id)
+}
+
+// DetachProject detaches node agent agentID from project id: the node stops that session.
+func (s *Services) DetachProject(id, agentID string) error {
+	if s.DetachAgent == nil {
+		return ErrNoNodes
+	}
+	return s.DetachAgent(agentID, id)
+}
+
 // journalProject records a lifecycle event so it shows up in the consoles and the audit trail.
 func (s *Services) journalProject(event string, m project.Meta, changed map[string]any) {
 	if s.Journal == nil {
@@ -162,6 +184,37 @@ func (s *Server) registerProjectRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+PathProjects+"/{id}/archive", s.auth(s.handleArchiveProject))
 	mux.HandleFunc("POST "+PathProjects+"/{id}/unarchive", s.auth(s.handleUnarchiveProject))
 	mux.HandleFunc("DELETE "+PathProjects+"/{id}", s.auth(s.handleDeleteProject))
+	mux.HandleFunc("POST "+PathProjects+"/{id}/attach", s.auth(s.handleAttach))
+	mux.HandleFunc("POST "+PathProjects+"/{id}/detach", s.auth(s.handleDetach))
+}
+
+// attachRequest names the node agent to attach/detach.
+type attachRequest struct {
+	Agent string `json:"agent"`
+}
+
+func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
+	var req attachRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := s.svc.AttachProject(r.PathValue("id"), req.Agent); err != nil {
+		writeProjectError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleDetach(w http.ResponseWriter, r *http.Request) {
+	var req attachRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := s.svc.DetachProject(r.PathValue("id"), req.Agent); err != nil {
+		writeProjectError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleListProjects(w http.ResponseWriter, _ *http.Request) {
@@ -230,7 +283,7 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 func writeProjectError(w http.ResponseWriter, err error) {
 	status := http.StatusBadRequest
 	switch {
-	case errors.Is(err, ErrNoProjects):
+	case errors.Is(err, ErrNoProjects), errors.Is(err, ErrNoNodes):
 		status = http.StatusNotImplemented
 	case errors.Is(err, project.ErrNotFound):
 		status = http.StatusNotFound
@@ -286,6 +339,16 @@ func (c *Client) UnarchiveProject(id string) (project.Meta, error) {
 	var out project.Meta
 	err := c.post(PathProjects+"/"+id+"/unarchive", struct{}{}, &out)
 	return out, err
+}
+
+// AttachProject attaches node agent agentID to project id.
+func (c *Client) AttachProject(id, agentID string) error {
+	return c.post(PathProjects+"/"+id+"/attach", attachRequest{Agent: agentID}, nil)
+}
+
+// DetachProject detaches node agent agentID from project id.
+func (c *Client) DetachProject(id, agentID string) error {
+	return c.post(PathProjects+"/"+id+"/detach", attachRequest{Agent: agentID}, nil)
 }
 
 // DeleteProject deletes an archived project's state; purgeDir also removes its project dir.

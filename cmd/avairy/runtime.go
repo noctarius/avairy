@@ -278,6 +278,14 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 	svc.AgentConfigs = func() []tui.AgentConfig {
 		return rs.agentConfigs(rt)
 	}
+	if d.controlOn {
+		svc.AttachAgent = func(agentID, projectID string) error {
+			return rs.controlCore().Attach(agentID, projectID)
+		}
+		svc.DetachAgent = func(agentID, projectID string) error {
+			return rs.controlCore().Detach(agentID, projectID)
+		}
+	}
 
 	// Snapshot the materialized views (task board + blackboard) with the journal seq they reflect,
 	// so a restart replays only the tail after the snapshot instead of the whole journal (DESIGN.md

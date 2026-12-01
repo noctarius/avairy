@@ -15,6 +15,9 @@ const (
 	PathApprove   = "/approve"
 	PathBundle    = "/repo/bundle"
 	PathManifest  = "/sync/manifest"
+	// PathNodeHeartbeat is the node-level heartbeat: liveness plus the node's current projects,
+	// independent of any project (a node may be attached to none).
+	PathNodeHeartbeat = "/node/heartbeat"
 )
 
 // ApprovalRequest asks core to route a gated action to the human operator (DESIGN.md §7). The
@@ -50,6 +53,8 @@ type EnrollRequest struct {
 	// Projects are the projects the node's agent works in (one session each); empty → core's
 	// primary project.
 	Projects []string `json:"projects,omitempty"`
+	// AllowProjects limits which projects the operator may attach the node's agent to (empty → any).
+	AllowProjects []string `json:"allowProjects,omitempty"`
 }
 
 // InboxMessage is a bus message addressed to a node's agent, delivered over the channel.
@@ -123,7 +128,10 @@ type HeartbeatRequest struct {
 // startup conflict (item #21): "resync" (checksum-manifest reconcile) or "resolve" (write markers,
 // reconcile as usual). Empty when there's nothing to do. Delivered (and cleared) on heartbeat.
 type HeartbeatResponse struct {
-	Directive string `json:"directive,omitempty"`
+	// Projects are the projects the node's agent is currently attached to (always sent, never null,
+	// by a core that knows projects): the node starts/stops sessions to match.
+	Projects  []string `json:"projects"`
+	Directive string   `json:"directive,omitempty"`
 	// Unlock lists paths the operator/agent resolved via resolve_conflict (#22): the node drops its
 	// lock so the next SyncDown lands the merged canonical content (clearing the stale markers).
 	Unlock []string `json:"unlock,omitempty"`

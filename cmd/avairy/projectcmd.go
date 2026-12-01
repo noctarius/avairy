@@ -30,6 +30,8 @@ type projectAPI interface {
 	ArchiveProject(id string) (project.Meta, error)
 	UnarchiveProject(id string) (project.Meta, error)
 	DeleteProject(id string, purgeDir bool) error
+	AttachProject(id, agentID string) error
+	DetachProject(id, agentID string) error
 }
 
 // projectCommand manages the projects a running core hosts (PROPOSAL-MULTI-PROJECT.md §9) through
@@ -84,6 +86,20 @@ func projectCommand() *cli.Command {
 				Flags: operatorConnFlags(),
 				Action: func(_ context.Context, cmd *cli.Command) error {
 					return withProjectClient(cmd, unarchiveProject)
+				},
+			},
+			{
+				Name: "attach", Usage: "attach a node's agent to a project (the node starts a session for it)", ArgsUsage: "<id> <node>",
+				Flags: operatorConnFlags(),
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					return withProjectClient(cmd, attachProject)
+				},
+			},
+			{
+				Name: "detach", Usage: "detach a node's agent from a project (the node stops that session; its dir is kept)", ArgsUsage: "<id> <node>",
+				Flags: operatorConnFlags(),
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					return withProjectClient(cmd, detachProject)
 				},
 			},
 			{
@@ -266,5 +282,37 @@ func deleteProject(cmd *cli.Command, c projectAPI) error {
 		return err
 	}
 	fmt.Printf("deleted project %s\n", id)
+	return nil
+}
+
+// projectAndNode returns the <id> <node> arguments.
+func projectAndNode(cmd *cli.Command) (string, string, error) {
+	if cmd.Args().Len() != 2 {
+		return "", "", fmt.Errorf("expected a project id and a node id")
+	}
+	return cmd.Args().Get(0), cmd.Args().Get(1), nil
+}
+
+func attachProject(cmd *cli.Command, c projectAPI) error {
+	id, node, err := projectAndNode(cmd)
+	if err != nil {
+		return err
+	}
+	if err := c.AttachProject(id, node); err != nil {
+		return err
+	}
+	fmt.Printf("attached %s to project %s (it starts a session on its next heartbeat)\n", node, id)
+	return nil
+}
+
+func detachProject(cmd *cli.Command, c projectAPI) error {
+	id, node, err := projectAndNode(cmd)
+	if err != nil {
+		return err
+	}
+	if err := c.DetachProject(id, node); err != nil {
+		return err
+	}
+	fmt.Printf("detached %s from project %s\n", node, id)
 	return nil
 }
