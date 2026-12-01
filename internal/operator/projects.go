@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"avairy/internal/journal"
@@ -30,7 +31,7 @@ type ProjectStore interface {
 	Update(id string, p project.Patch) (project.Meta, error)
 	Archive(id string) (project.Meta, error)
 	Unarchive(id string) (project.Meta, error)
-	Delete(id string, purgeDir bool) error
+	Delete(ctx context.Context, id string, purgeDir, force bool) error
 }
 
 var (
@@ -116,8 +117,8 @@ func (s *Services) UnarchiveProject(id string) (project.Meta, error) {
 }
 
 // DeleteProject permanently removes an archived project's state from core; purgeDir also removes
-// its project dir (never an external one).
-func (s *Services) DeleteProject(id string, purgeDir bool) error {
+// its project dir (never an external one, and one with unsaved work only with force).
+func (s *Services) DeleteProject(id string, purgeDir, force bool) error {
 	if s.Projects == nil {
 		return ErrNoProjects
 	}
@@ -125,7 +126,7 @@ func (s *Services) DeleteProject(id string, purgeDir bool) error {
 		return ErrProjectOpen
 	}
 	m, _ := s.Projects.Get(id)
-	if err := s.Projects.Delete(id, purgeDir); err != nil {
+	if err := s.Projects.Delete(context.Background(), id, purgeDir, force); err != nil {
 		return err
 	}
 	s.journalProject("project_deleted", m, map[string]any{"purged_dir": purgeDir})
@@ -272,7 +273,8 @@ func (s *Server) handleUnarchiveProject(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 	purge, _ := strconv.ParseBool(r.URL.Query().Get("purge"))
-	if err := s.svc.DeleteProject(r.PathValue("id"), purge); err != nil {
+	force, _ := strconv.ParseBool(r.URL.Query().Get("force"))
+	if err := s.svc.DeleteProject(r.PathValue("id"), purge, force); err != nil {
 		writeProjectError(w, err)
 		return
 	}
@@ -288,7 +290,7 @@ func writeProjectError(w http.ResponseWriter, err error) {
 	case errors.Is(err, project.ErrNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, project.ErrExists), errors.Is(err, project.ErrArchived),
-		errors.Is(err, project.ErrNotArchived), errors.Is(err, project.ErrOverlap),
+		errors.Is(err, project.ErrNotArchived), errors.Is(err, project.ErrOverlap), errors.Is(err, project.ErrUnsavedWork),
 		errors.Is(err, ErrProjectOpen):
 		status = http.StatusConflict
 	}
@@ -352,10 +354,17 @@ func (c *Client) DetachProject(id, agentID string) error {
 }
 
 // DeleteProject deletes an archived project's state; purgeDir also removes its project dir.
-func (c *Client) DeleteProject(id string, purgeDir bool) error {
-	path := PathProjects + "/" + id
+func (c *Client) DeleteProject(id string, purgeDir, force bool) error {
+	q := url.Values{}
 	if purgeDir {
-		path += "?purge=1"
+		q.Set("purge", "1")
+	}
+	if force {
+		q.Set("force", "1")
+	}
+	path := PathProjects + "/" + id
+	if len(q) > 0 {
+		path += "?" + q.Encode()
 	}
 	return c.send(http.MethodDelete, path, nil, nil)
 }

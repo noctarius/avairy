@@ -127,7 +127,7 @@ func TestLifecycle(t *testing.T) {
 	}
 
 	// Delete requires archiving first; archived projects are read-only.
-	if err := s.Delete("api", false); !errors.Is(err, ErrNotArchived) {
+	if err := s.Delete(context.Background(), "api", false, false); !errors.Is(err, ErrNotArchived) {
 		t.Fatalf("Delete(active) err = %v, want ErrNotArchived", err)
 	}
 	if m, err = s.Archive("api"); err != nil || !m.Archived || m.ArchivedAt == nil {
@@ -150,7 +150,7 @@ func TestLifecycle(t *testing.T) {
 	}
 
 	// Deleting keeps the project dir (the operator's code) unless asked to purge it.
-	if err := s2.Delete("api", false); err != nil {
+	if err := s2.Delete(context.Background(), "api", false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s2.Get("api"); ok {
@@ -170,7 +170,7 @@ func TestLifecycle(t *testing.T) {
 	if _, err := s2.Archive("api"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s2.Delete("api", true); err != nil {
+	if err := s2.Delete(context.Background(), "api", true, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "api")); !errors.Is(err, os.ErrNotExist) {
@@ -187,7 +187,7 @@ func TestDeleteNeverPurgesExternalDir(t *testing.T) {
 	if _, err := s.Archive("lib"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Delete("lib", true); err == nil {
+	if err := s.Delete(context.Background(), "lib", true, false); err == nil {
 		t.Fatal("purging an external dir succeeded")
 	}
 	if _, ok := s.Get("lib"); !ok {
@@ -267,5 +267,35 @@ func TestRootAsSingleProject(t *testing.T) {
 	}
 	if _, err := s.Create(context.Background(), Spec{ID: "web"}); !errors.Is(err, ErrOverlap) {
 		t.Fatalf("subfolder in a single-project workspace err = %v, want ErrOverlap", err)
+	}
+}
+
+// Purging a project dir refuses to lose uncommitted changes or commits no remote has, unless forced.
+func TestPurgeRefusesUnsavedWork(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	ctx := context.Background()
+	s := mustOpen(t, t.TempDir())
+	if _, err := s.Create(ctx, Spec{ID: "api", Init: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Root(), "api", "wip.go"), []byte("package api"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Archive("api"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, "api", true, false); !errors.Is(err, ErrUnsavedWork) || !strings.Contains(err.Error(), "uncommitted") {
+		t.Fatalf("purge with uncommitted work err = %v", err)
+	}
+	if _, ok := s.Get("api"); !ok {
+		t.Fatal("refused purge still deleted the project")
+	}
+	if err := s.Delete(ctx, "api", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), "api")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("forced purge left the dir: %v", err)
 	}
 }

@@ -217,3 +217,28 @@ func Clone(ctx context.Context, url, dir string) error {
 	_, err := runGit(ctx, "", "clone", "--quiet", "--", url, dir)
 	return err
 }
+
+// UnsavedWork describes what deleting the work tree in dir would lose: uncommitted changes
+// (including untracked files) and commits on local branches that no remote has. Empty means
+// nothing; a dir that isn't a git work tree reports nothing.
+func UnsavedWork(ctx context.Context, dir string) (string, error) {
+	if out, err := runGit(ctx, dir, "rev-parse", "--is-inside-work-tree"); err != nil || strings.TrimSpace(out) != "true" {
+		return "", nil
+	}
+	var parts []string
+	status, err := runGit(ctx, dir, "status", "--porcelain")
+	if err != nil {
+		return "", err
+	}
+	if n := len(strings.Split(strings.TrimSpace(status), "\n")); strings.TrimSpace(status) != "" {
+		parts = append(parts, fmt.Sprintf("%d uncommitted change(s)", n))
+	}
+	unpushed, err := runGit(ctx, dir, "log", "--branches", "--not", "--remotes", "--oneline")
+	if err != nil {
+		return "", err
+	}
+	if s := strings.TrimSpace(unpushed); s != "" {
+		parts = append(parts, fmt.Sprintf("%d commit(s) not on any remote", len(strings.Split(s, "\n"))))
+	}
+	return strings.Join(parts, ", "), nil
+}
