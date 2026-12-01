@@ -56,6 +56,10 @@ type Services struct {
 	// Projects is the project registry behind the lifecycle API (create/edit/archive/delete). nil
 	// disables project management.
 	Projects ProjectStore
+	// Project is the project these services operate ("" for a core without projects).
+	Project string
+	// AgentProjects maps each node agent to the projects it works in. nil → none known.
+	AgentProjects func() map[string][]string
 	// CoreJournal, if set, is core's project-independent journal: project lifecycle changes are
 	// recorded there (the audit trail) as well as in this console's project journal.
 	CoreJournal journal.Log
@@ -298,7 +302,10 @@ func commonPrefix(a, b string) string {
 
 // state assembles the snapshot the client reads while rendering.
 func (s *Services) state() State {
-	st := State{Roster: callOrNil(s.Roster)}
+	st := State{Roster: callOrNil(s.Roster), Project: s.Project}
+	if s.AgentProjects != nil {
+		st.AgentProjects = s.AgentProjects()
+	}
 	if s.Tasks != nil {
 		st.Tasks = s.Tasks()
 	}
@@ -341,6 +348,8 @@ func (s *Services) Deps() tui.Deps {
 		CloseConsult:    s.CloseConsult,
 		Reconfigure:     s.Reconfigure,
 		Configs:         s.AgentConfigs,
+		Project:         s.Project,
+		AgentProjects:   s.AgentProjects,
 		Compact:         s.Compact,
 		ClearSession:    s.ClearSession,
 		Commit:          s.Commit,

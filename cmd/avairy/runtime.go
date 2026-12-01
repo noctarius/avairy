@@ -256,7 +256,8 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 		Journal: jrnl, Roster: rosterOf(mcpSrv), Tasks: bd.List,
 		Notes:     func() []board.Note { return mcpSrv.Blackboard().Read("") }, // blackboard view (#27)
 		Approvals: fleetApprovals{rs: rs, own: id}, Conflicts: rt.conflicts, Bus: b,
-		Projects: d.store, CoreJournal: d.coreJournal,
+		Projects: d.store, CoreJournal: d.coreJournal, Project: id,
+		AgentProjects: rs.agentProjects,
 	}
 	rt.svc = svc
 	svc.ProjectOpen = rs.isPrimary
@@ -441,6 +442,21 @@ func (rs *runtimes) wireControl(rt *projectRuntime) {
 		rs.core.AddChannel(ch)
 	}
 	rs.mu.Unlock()
+}
+
+// agentProjects maps each agent-driving node to the projects it works in.
+func (rs *runtimes) agentProjects() map[string][]string {
+	core := rs.controlCore()
+	if core == nil {
+		return nil
+	}
+	out := map[string][]string{}
+	for _, n := range core.Nodes() {
+		if n.Caps["family"] != "" && len(n.Projects) > 0 {
+			out[n.ID] = n.Projects
+		}
+	}
+	return out
 }
 
 // nodeOnline reports whether a node is enrolled and live (false when nodes can't connect).

@@ -850,6 +850,8 @@
       const agentOver = new Set(); // ids over budget (#26)
       const configs = new Map(); // id -> reconfigure options (modes, models, current)
       const openConflicts = new Set(); // conflict ids whose overview is expanded (survives re-render)
+      const agentProjects = {}; // node agent id -> every project it works in
+      let currentProject = project; // core's answer (names the primary when the URL doesn't)
       let cost = 0;
       const $ = (id) => document.getElementById(id);
 
@@ -1626,6 +1628,15 @@
           const n = d.querySelector(".name");
           n.textContent = id;
           n.style.color = colorFor(id);
+          // Badge agents that also work in other projects.
+          const others = (agentProjects[id] || []).filter((p) => p !== currentProject);
+          if (others.length) {
+            const b = document.createElement("span");
+            b.className = "st";
+            b.textContent = "+" + others.join(",");
+            b.title = "also works in: " + others.join(", ");
+            n.after(b);
+          }
           // ⚙ opens the reconfigure dialog for agents whose family can change model or effort.
           const cfg = configs.get(id);
           if (cfg && (cfg.modelMode || cfg.effortMode)) {
@@ -1801,6 +1812,9 @@
         });
         configs.clear();
         (st.configs || []).forEach((c) => configs.set(c.agent, c));
+        if (st.project) currentProject = st.project;
+        for (const k of Object.keys(agentProjects)) delete agentProjects[k];
+        Object.assign(agentProjects, st.agentProjects || {});
         renderFleet();
         renderTasks(st.tasks);
         renderNotes(st.notes);

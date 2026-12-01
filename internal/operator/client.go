@@ -196,6 +196,8 @@ func (c *Client) Deps() tui.Deps {
 		CloseConsult:     c.closeConsult,
 		Reconfigure:      c.reconfigure,
 		Configs:          c.configs,
+		Project:          c.currentProject(),
+		AgentProjects:    c.agentProjects,
 		Compact:          c.compact,
 		ClearSession:     c.clearSession,
 		Commit:           c.commit,
@@ -255,6 +257,23 @@ func (c *Client) pendingConflicts() []tui.ConflictItem {
 		out = append(out, tui.ConflictItem{ID: cf.ID, Path: cf.Path, HubVersion: cf.HubVersion, Source: cf.Source, Detail: cf.Detail})
 	}
 	return out
+}
+
+// currentProject is the project the attached state is for (core's answer, so "" resolves to the
+// primary's real id).
+func (c *Client) currentProject() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state.Project != "" {
+		return c.state.Project
+	}
+	return c.project
+}
+
+func (c *Client) agentProjects() map[string][]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state.AgentProjects
 }
 
 func (c *Client) configs() []tui.AgentConfig {

@@ -120,7 +120,6 @@ func runTUIOn(core, token, proj string, httpClient *http.Client, api *operator.C
 		return "", fmt.Errorf("connect: %w", err)
 	}
 	deps := client.Deps()
-	deps.Project = proj
 	deps.Projects = func() []string {
 		list, err := api.ListProjects()
 		if err != nil {
@@ -133,9 +132,6 @@ func runTUIOn(core, token, proj string, httpClient *http.Client, api *operator.C
 			}
 		}
 		return ids
-	}
-	if proj == "" {
-		deps.Project = "primary"
 	}
 	return tui.RunSwitch(deps)
 }

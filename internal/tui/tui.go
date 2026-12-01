@@ -85,6 +85,9 @@ type Deps struct {
 	// ends Run with the chosen id (see RunSwitch) so the caller reopens the console on it.
 	Project  string
 	Projects func() []string
+	// AgentProjects maps node agents to all the projects they work in; the fleet line badges an
+	// agent with the others. Nil → no badges.
+	AgentProjects func() map[string][]string
 }
 
 // AgentConfig is one agent's reconfigure surface for the dialog: whether model/effort can change
@@ -199,7 +202,7 @@ const reactWindow = 5
 type Model struct {
 	deps     Deps
 	switchTo string // set by /project <id>: Run returns it so the caller reopens on that project
-	sub  <-chan journal.Record
+	sub      <-chan journal.Record
 
 	width, height int
 	tab           int
@@ -1622,6 +1625,23 @@ func (m *Model) tabBar() string {
 	return strings.Join(parts, dimTab.Render("  |  "))
 }
 
+// elsewhere renders the other projects agent id also works in (" +web,docs"), or "".
+func (m *Model) elsewhere(id string) string {
+	if m.deps.AgentProjects == nil {
+		return ""
+	}
+	var others []string
+	for _, p := range m.deps.AgentProjects()[id] {
+		if p != m.deps.Project {
+			others = append(others, p)
+		}
+	}
+	if len(others) == 0 {
+		return ""
+	}
+	return helpStyle.Render(" +" + strings.Join(others, ","))
+}
+
 func (m *Model) fleetLine() string {
 	if len(m.agentOrder) == 0 {
 		return helpStyle.Render("fleet: (no agents yet)") + fmt.Sprintf("   cost $%.2f", m.cost)
@@ -1648,7 +1668,7 @@ func (m *Model) fleetLine() string {
 		if a.overBudget {
 			spend = warnStyle.Render(fmt.Sprintf(" $%.2f⚠", a.cost)) // over budget
 		}
-		parts = append(parts, fmt.Sprintf("%s%s %s[%s]%s", tag, dot, id, a.status, spend))
+		parts = append(parts, fmt.Sprintf("%s%s %s[%s]%s%s", tag, dot, id, a.status, spend, m.elsewhere(id)))
 	}
 	return "fleet: " + strings.Join(parts, "  ") + fmt.Sprintf("   cost $%.2f", m.cost)
 }
