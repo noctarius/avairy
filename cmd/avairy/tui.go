@@ -20,7 +20,7 @@ func tuiCommand() *cli.Command {
 		Commands: []*cli.Command{{
 			Name:   "connect",
 			Usage:  "attach the operator console (the same TUI) to a remote core",
-			Flags:  operatorConnFlags(),
+			Flags:  tuiConnectFlags(),
 			Action: runTUIConnect,
 		}},
 	}
@@ -37,6 +37,13 @@ func operatorConnFlags() []cli.Flag {
 		&cli.StringFlag{Name: "join", Usage: "operator-join string (core URL + CA + token or cert)"},
 		&cli.StringFlag{Name: "join-file", Usage: "file with an operator-join (core's .avairy/operator-join, or one from `core add-operator`)"},
 	}
+}
+
+// tuiConnectFlags adds the project to attach to.
+func tuiConnectFlags() []cli.Flag {
+	return append(operatorConnFlags(),
+		&cli.StringFlag{Name: "project", Usage: "project to attach to (default: core's primary project)"},
+	)
 }
 
 // operatorConn resolves core's URL, the operator token and an HTTP client (TLS trust + optional
@@ -93,7 +100,7 @@ func runTUIConnect(_ context.Context, cmd *cli.Command) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	client, err := operator.Connect(ctx, core, token, httpClient)
+	client, err := operator.ConnectProject(ctx, core, token, cmd.String("project"), httpClient)
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}

@@ -34,8 +34,8 @@ type ProjectStore interface {
 var (
 	// ErrNoProjects is returned when core wasn't wired with a project registry.
 	ErrNoProjects = errors.New("project management is not available on this core")
-	// ErrProjectOpen is returned when archiving or deleting a project core is running.
-	ErrProjectOpen = errors.New("project is open in the running core; switch core to another project first")
+	// ErrProjectOpen is returned when archiving or deleting core's primary project.
+	ErrProjectOpen = errors.New("project is the running core's primary project (the one its console shows and local agents work in); restart core with --project <other> first")
 )
 
 // ListProjects returns every project (active and archived).
@@ -57,6 +57,7 @@ func (s *Services) CreateProject(ctx context.Context, spec project.Spec) (projec
 		return project.Meta{}, err
 	}
 	s.journalProject("project_created", m, nil)
+	s.notifyProject("project_created", m)
 	return m, nil
 }
 
@@ -77,6 +78,7 @@ func (s *Services) UpdateProject(id string, p project.Patch) (project.Meta, erro
 		changed["description"] = *p.Description
 	}
 	s.journalProject("project_updated", m, changed)
+	s.notifyProject("project_updated", m)
 	return m, nil
 }
 
@@ -93,6 +95,7 @@ func (s *Services) ArchiveProject(id string) (project.Meta, error) {
 		return project.Meta{}, err
 	}
 	s.journalProject("project_archived", m, nil)
+	s.notifyProject("project_archived", m)
 	return m, nil
 }
 
@@ -106,6 +109,7 @@ func (s *Services) UnarchiveProject(id string) (project.Meta, error) {
 		return project.Meta{}, err
 	}
 	s.journalProject("project_unarchived", m, nil)
+	s.notifyProject("project_unarchived", m)
 	return m, nil
 }
 
@@ -123,6 +127,7 @@ func (s *Services) DeleteProject(id string, purgeDir bool) error {
 		return err
 	}
 	s.journalProject("project_deleted", m, map[string]any{"purged_dir": purgeDir})
+	s.notifyProject("project_deleted", m)
 	return nil
 }
 
@@ -139,6 +144,13 @@ func (s *Services) journalProject(event string, m project.Meta, changed map[stri
 		rec["changed"] = changed
 	}
 	s.Journal.Append(journal.KindSystem, "human", rec)
+}
+
+// notifyProject runs the ProjectChanged hook, if any.
+func (s *Services) notifyProject(event string, m project.Meta) {
+	if s.ProjectChanged != nil {
+		s.ProjectChanged(event, m)
+	}
 }
 
 // --- HTTP ---

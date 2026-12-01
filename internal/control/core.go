@@ -56,15 +56,23 @@ type Core struct {
 
 // NewCore returns a Core whose primary project channel is backed by hub, journaling to jrnl.
 func NewCore(hub *workspace.Hub, jrnl journal.Log) *Core {
+	return NewCoreFor(NewChannel("", hub, jrnl))
+}
+
+// NewCoreFor returns a Core whose primary project is served by primary.
+func NewCoreFor(primary *Channel) *Core {
 	c := &Core{
-		Channel:         NewChannel("", hub, jrnl),
+		Channel:         primary,
 		LivenessTimeout: 15 * time.Second,
 		bound:           make(map[string]string),
 		sessions:        make(map[string]string),
 		nodes:           make(map[string]*NodeInfo),
 		channels:        make(map[string]*Channel),
 	}
-	c.Channel.core = c
+	primary.core = c
+	if primary.ID != "" {
+		c.channels[primary.ID] = primary
+	}
 	return c
 }
 
@@ -87,6 +95,16 @@ func (c *Core) AddChannel(ch *Channel) {
 	defer c.mu.Unlock()
 	ch.core = c
 	c.channels[ch.ID] = ch
+}
+
+// RemoveChannel unregisters project id's channel (not the primary): its nodes' requests for it
+// then fail with 404 until it's added again.
+func (c *Core) RemoveChannel(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id != "" && id != c.Channel.ID {
+		delete(c.channels, id)
+	}
 }
 
 // ChannelFor returns project id's channel ("" → the primary), or nil if unknown.

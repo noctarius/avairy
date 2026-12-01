@@ -64,7 +64,7 @@ func TestProjectLifecycleOverTheWire(t *testing.T) {
 	if err := c.DeleteProject("api", false); err == nil || !strings.Contains(err.Error(), "archived") {
 		t.Fatalf("delete of an active project err = %v, want must-be-archived", err)
 	}
-	if _, err := c.ArchiveProject("open"); err == nil || !strings.Contains(err.Error(), "open in the running core") {
+	if _, err := c.ArchiveProject("open"); err == nil || !strings.Contains(err.Error(), "primary project") {
 		t.Fatalf("archiving the open project err = %v", err)
 	}
 	if _, err := c.ArchiveProject("api"); err != nil {

@@ -42,7 +42,6 @@ import (
 	"avairy/internal/facilitator"
 	"avairy/internal/gating"
 	"avairy/internal/git"
-	"avairy/internal/index"
 	"avairy/internal/journal"
 	"avairy/internal/mcp"
 	"avairy/internal/operator"
@@ -165,8 +164,9 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 
 	// Projects (PROPOSAL-MULTI-PROJECT.md): the current dir is the workspace root. Each project owns
 	// its journal, board, blackboard and hub under .avairy/projects/<id>/, and its dir is <root>/<id>
-	// (or an external path). For now core runs one project at a time; its dir is what gets seeded
-	// into the hub and synced.
+	// (or an external path). Core runs every active project; the selected one is the primary — the
+	// one the attached TUI shows, where local agents (--live/--demo) run, and where requests naming
+	// no project go.
 	projects, err := project.Open(".")
 	if err != nil {
 		fail("open projects", err)
@@ -175,80 +175,11 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	if err != nil {
 		fail("select project", err)
 	}
-	proj, err := openCoreProject(projects, meta)
-	if err != nil {
-		fail("open project", err)
+	if meta.Archived {
+		fail("open project", fmt.Errorf("%w: %s (unarchive it first)", project.ErrArchived, meta.ID))
 	}
-	defer proj.Close()
 	_ = projects.SetCurrent(meta.ID)
-	*workspaceDir = proj.workDir
-	jrnl, b, bd, mcpSrv := proj.jrnl, proj.bus, proj.board, proj.mcpSrv
-	stateDir := proj.dir
-	// fresh_look: any agent can request a clean-context second opinion (DESIGN.md §8).
-	mcpSrv.EnableFreshLook(makeFreshLook(*family, *model, bd, mcpSrv.Blackboard()))
 
-	// Human-in-the-loop gating broker (DESIGN.md §7): gated actions from any agent (local or
-	// via a node) block here until the operator allows/denies them in the TUI. Journaling the
-	// lifecycle both audits it and wakes the TUI to refresh its approvals view. The wait is
-	// bounded (just under the node hook's 300s timeout) and fails closed.
-	approvals := control.NewApprovals(280 * time.Second)
-	approvals.OnRequest = func(a control.Approval) {
-		jrnl.Append(journal.KindSystem, a.AgentID, map[string]any{"event": "approval_requested", "id": a.ID, "kind": a.Kind, "summary": a.Summary})
-	}
-	approvals.OnResolve = func(a control.Approval, decision string) {
-		jrnl.Append(journal.KindSystem, a.AgentID, map[string]any{"event": "approval_resolved", "id": a.ID, "kind": a.Kind, "summary": a.Summary, "decision": decision})
-	}
-
-	// Owner-less conflicts (DESIGN.md §9, item #19): the operator's seed workspace diverging from a
-	// node's edit (or a git conflict) has no agent to hand it to, so it surfaces in the TUI Conflicts
-	// view. Journaling the lifecycle wakes the TUI to refresh.
-	conflictBroker := control.NewConflicts()
-	conflictBroker.OnRaise = func(oc control.OperatorConflict) {
-		jrnl.Append(journal.KindSystem, "core", map[string]any{"event": "conflict_raised", "id": oc.ID, "path": oc.Path, "source": oc.Source})
-	}
-	conflictBroker.OnResolve = func(oc control.OperatorConflict, decision string) {
-		jrnl.Append(journal.KindSystem, "core", map[string]any{"event": "conflict_resolved", "id": oc.ID, "path": oc.Path, "decision": decision})
-	}
-
-	roster := func() []string {
-		metas := mcpSrv.AgentList()
-		ids := make([]string, 0, len(metas))
-		for _, mm := range metas {
-			ids = append(ids, mm.ID)
-		}
-		return ids
-	}
-	// The single operator surface (#18): it yields both the in-process TUI deps (svc.Deps) and the
-	// remote operator API (operator.NewServer below, mounted on the control listener). Commit /
-	// Control / NewToken are func fields filled in once the control API + git are set up; they're
-	// read at request time, so a remote client that connects later sees them.
-	svc := &operator.Services{
-		Journal: jrnl, Roster: roster, Tasks: bd.List,
-		Notes:     func() []board.Note { return mcpSrv.Blackboard().Read("") }, // blackboard view (#27)
-		Approvals: approvals, Conflicts: conflictBroker, Bus: b,
-		Projects: projects,
-	}
-	svc.ProjectOpen = func(id string) bool {
-		return id == proj.meta.ID
-	}
-	// Reconfigure a core-local agent directly; serveControlAPI overrides this to also route to nodes.
-	svc.ReconfigureAgent = func(agentID, rcModel, rcEffort string) {
-		if sup := localAgents.get(agentID); sup != nil {
-			sup.Reconfigure(rcModel, rcEffort)
-		}
-	}
-	svc.AgentConfigs = localConfigs // serveControlAPI extends this with node agents
-	// Compact a core-local agent directly; serveControlAPI overrides this to also route to nodes.
-	svc.CompactAgent = func(agentID string) {
-		if sup := localAgents.get(agentID); sup != nil {
-			sup.Compact()
-		}
-	}
-	svc.ClearSessionAgent = func(agentID string) {
-		if sup := localAgents.get(agentID); sup != nil {
-			sup.ClearSession()
-		}
-	}
 	opToken := *operatorToken
 	if opToken == "" {
 		opToken = operator.RandomToken()
@@ -260,7 +191,7 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 
 	// HTTP servers' per-connection errors (e.g. a browser refusing the self-signed cert, which the
 	// peer reports as a TLS alert) must NOT hit the terminal — under the TUI's alt-screen they
-	// corrupt the display. Route every server's ErrorLog to a file instead of the default stderr.
+	// corrupt the display. Route every server's ErrorLog (and project runtime warnings) to a file.
 	httpLog := log.New(io.Discard, "", 0)
 	if f, ferr := os.OpenFile(filepath.Join(".avairy", "server.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); ferr == nil {
 		httpLog = log.New(f, "", log.LstdFlags)
@@ -274,68 +205,56 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	if err != nil {
 		fail("listen local bus", err)
 	}
-	// The loopback listener also serves the operator API, so CLIs on this machine (`avairy project`)
-	// reach a core that doesn't --advertise. Its operator-join is overwritten by serveControlAPI's
-	// advertised one when the control API is up.
-	localMux := http.NewServeMux()
-	localMux.Handle(mcp.EndpointPath, mcpSrv.HTTPHandler())
-	localMux.Handle("/operator/", operator.NewServer(svc, opToken, false).Handler())
-	go (&http.Server{Handler: localMux, ErrorLog: httpLog}).Serve(lnLocal)
 	_, localPort, _ := net.SplitHostPort(lnLocal.Addr().String())
-	_ = os.WriteFile(localOperatorJoin, []byte(control.EncodeJoin(control.JoinBundle{Core: "http://127.0.0.1:" + localPort, Token: opToken})), 0o600)
-	busURL := "http://127.0.0.1:" + localPort + mcp.EndpointPath
+	localBase := "http://127.0.0.1:" + localPort
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Queryable SQLite projection of the journal (DESIGN.md §10): search over message/agent content
-	// and a seq→segment map for locating old records in the cold archive. Always-on but fail-soft —
-	// the JSONL segments remain the source of truth, so a DB failure just disables querying.
-	if ix, err := index.Open(proj.indexPath()); err != nil {
-		fmt.Fprintln(os.Stderr, "avairy: open journal index (search disabled):", err)
-	} else {
-		svc.JournalIndex = ix
-		go ix.Run(ctx, stateDir, jrnl)
-		defer ix.Close()
+	// An LLM-backed fresh look / dispatch picker needs a real agent family, so it's gated to -live or
+	// a control server (a -demo mock loop must not spend credits).
+	rs := newRuntimes(ctx, runtimeDeps{
+		store: projects, family: *family, model: *model, gateEdits: *gateEdits,
+		budget: *budget, agentBudget: *agentBudget, realAgents: *live || *advertise != "",
+		controlOn: *advertise != "", opToken: opToken, web: *web, httpLog: httpLog, localBase: localBase,
+	})
+	defer rs.stopAll()
+	primary, err := rs.start(meta)
+	if err != nil {
+		fail("open project", err)
 	}
+	rs.startAll() // the other active projects run alongside the primary
+	b, jrnl := primary.bus, primary.jrnl
+	busURL := primary.busURL(localBase)
 
-	// Operator-spawned ephemeral consult agents (#24): /consult opens a disposable agent on core,
-	// /close tears it down. Wired into the operator surface so the TUI and web both drive it.
-	consults := &consultMgr{
-		ctx: ctx, family: *family, model: *model, busURL: busURL, b: b, jrnl: jrnl,
-		approvals: approvals, mcpSrv: mcpSrv, gateEdits: *gateEdits,
-		cancel: map[string]context.CancelFunc{}, node: map[string]string{}, used: map[string]bool{},
-	}
-	svc.Consult = consults.Open
-	svc.CloseConsult = consults.Close
+	// The loopback listener also serves the operator API, so CLIs on this machine (`avairy project`)
+	// reach a core that doesn't --advertise. Its operator-join is overwritten by serveControlAPI's
+	// advertised one when the control API is up.
+	localMux := http.NewServeMux()
+	localMux.Handle(mcp.EndpointPath, rs.mcpHandler())
+	localMux.Handle(mcp.EndpointPath+"/", rs.mcpHandler())
+	localMux.Handle("/operator/", rs.operatorHandler())
+	go (&http.Server{Handler: localMux, ErrorLog: httpLog}).Serve(lnLocal)
+	_ = os.WriteFile(localOperatorJoin, []byte(control.EncodeJoin(control.JoinBundle{Core: localBase, Token: opToken})), 0o600)
 
 	// Optionally serve the node control + operator API so remote daemons enroll/sync and remote
-	// consoles attach. All of it (hub, seed sync, control.Core, servers, join bundles) lives in
-	// serveControlAPI; it returns a cleanup to run at exit.
+	// consoles attach.
 	if *advertise != "" {
-		defer serveControlAPI(controlDeps{
-			ctx: ctx, jrnl: jrnl, b: b, mcpSrv: mcpSrv, proj: proj, svc: svc,
-			approvals: approvals, conflicts: conflictBroker, consults: consults,
+		serveControlAPI(controlDeps{
+			ctx: ctx, rs: rs,
 			ca: ca, serverCert: serverCert, caPEM: caPEM,
 			opToken: opToken, httpLog: httpLog, mtlsEnabled: mtlsEnabled,
-			workspaceDir: workspaceDir, tlsCert: tlsCert, tlsKey: tlsKey,
+			tlsCert: tlsCert, tlsKey: tlsKey,
 			advertise: advertise, advertisePort: advertisePort, send: send, tlsAuto: tlsAuto, web: web, headless: headless,
-		})()
+		})
 	}
-
-	// Background services: the facilitator nudges stuck agents and routes @facilitator requests; the
-	// cost monitor enforces budgets. An LLM-backed fresh look / dispatch picker needs a real agent
-	// family, so it's gated to -live or a control server (a -demo mock loop must not spend credits).
-	realAgents := *live || *advertise != ""
-	startFacilitator(ctx, b, mcpSrv, bd, jrnl, realAgents, *family, *model)
-	startCostMonitor(jrnl, b, *agentBudget, *budget)
-	startFacilitatorDispatch(ctx, b, mcpSrv, jrnl, realAgents, *family, *model)
 
 	caps := map[string]string{"os": runtime.GOOS}
 
 	// Local agents are opt-in: none by default (bring agents via avairy-node). -live runs one
 	// real 'alice'; -demo spawns mock alice+bob for the playground/tests; -send needs a local
-	// 'alice' to talk to, so default it to a mock when neither -live nor -demo is set.
+	// 'alice' to talk to, so default it to a mock when neither -live nor -demo is set. They work
+	// in the primary project.
 	runLiveAlice := *live
 	runMockAlice := *demo && !*live
 	runMockBob := *demo
@@ -343,9 +262,10 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 		runMockAlice = true
 	}
 
+	mcpSrv := primary.mcpSrv
 	if runLiveAlice {
 		mcpSrv.RegisterAgent("alice", mcp.AgentRoles("alice", caps), caps)
-		startLiveAlice(ctx, *family, *model, busURL, b, jrnl, approvals, *gateEdits, *idleSleep)
+		startLiveAlice(ctx, *family, *model, busURL, b, jrnl, primary.approvals, *gateEdits, *idleSleep)
 	}
 	if runMockAlice {
 		mcpSrv.RegisterAgent("alice", []string{"backend"}, caps)
@@ -370,21 +290,13 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 		return nil
 	}
 	// The attached TUI runs in-process against the same operator surface a remote client uses.
-	return tui.Run(svc.Deps())
+	return tui.Run(primary.svc.Deps())
 }
 
-// controlDeps are the built components + flag pointers serveControlAPI needs. Flags are passed as
-// pointers so the (verbatim) wiring below dereferences them exactly as it did inside main().
+// controlDeps are the built components + flag pointers serveControlAPI needs.
 type controlDeps struct {
 	ctx         context.Context
-	jrnl        journal.Log
-	b           *bus.Bus
-	mcpSrv      *mcp.Server
-	proj        *coreProject
-	svc         *operator.Services
-	approvals   *control.Approvals
-	conflicts   *control.Conflicts
-	consults    *consultMgr
+	rs          *runtimes
 	ca          *control.CA
 	serverCert  tls.Certificate
 	caPEM       []byte
@@ -392,184 +304,36 @@ type controlDeps struct {
 	httpLog     *log.Logger
 	mtlsEnabled bool
 
-	workspaceDir, tlsCert, tlsKey, advertise, advertisePort, send *string
-	tlsAuto, web, headless                                        *bool
+	tlsCert, tlsKey, advertise, advertisePort, send *string
+	tlsAuto, web, headless                          *bool
 }
 
-// serveControlAPI stands up the node control API + operator API on one listener: restores/persists
-// the canonical hub, seeds the workspace, wires the control.Core callbacks, serves (TLS per config),
-// and writes the join bundles. Returns a cleanup to run at exit (persist hub, prune worktrees).
-func serveControlAPI(d controlDeps) func() {
-	ctx, jrnl, b, mcpSrv, svc := d.ctx, d.jrnl, d.b, d.mcpSrv, d.svc
-	approvals, conflictBroker, consults := d.approvals, d.conflicts, d.consults
+// serveControlAPI stands up the node control API, the operator API and the MCP bus on one
+// listener (TLS per config) and writes the join bundles. Every running project is reachable on it:
+// nodes pick theirs with the X-Avairy-Project header, their agents' MCP proxies use /mcp/<project>,
+// and operator clients name the project the same way (none → the primary).
+func serveControlAPI(d controlDeps) {
+	ctx, rs := d.ctx, d.rs
 	ca, serverCert, caPEM := d.ca, d.serverCert, d.caPEM
 	opToken, httpLog, mtlsEnabled := d.opToken, d.httpLog, d.mtlsEnabled
-	workspaceDir, tlsCert, tlsKey, advertise, advertisePort, send := d.workspaceDir, d.tlsCert, d.tlsKey, d.advertise, d.advertisePort, d.send
+	tlsCert, tlsKey, advertise, advertisePort, send := d.tlsCert, d.tlsKey, d.advertise, d.advertisePort, d.send
 	bindAddr := "0.0.0.0:" + *advertisePort // one listener, all interfaces; --advertise is the host nodes dial
 	tlsAuto, web, headless := d.tlsAuto, d.web, d.headless
 
-	var commitFn func(string) (string, error)                    // operator-initiated /commit; nil unless git is enabled
-	var bundleFn func(context.Context, []string) ([]byte, error) // repo bundle for node mirrors; nil unless git is enabled
-	var operatorJoinFile string
-	var cleanups []func()
-
-	// Restore the canonical hub from disk so a core restart doesn't lose state (DESIGN.md §9);
-	// persist it periodically and on clean shutdown.
-	hubPath := d.proj.hubPath()
-	hub, err := workspace.LoadHub(hubPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "avairy: load hub (starting empty):", err)
-		hub = workspace.NewHub()
-	}
-	cleanups = append(cleanups, func() {
-		if err := hub.Save(hubPath); err != nil {
-			fmt.Fprintln(os.Stderr, "avairy: persist hub:", err)
-		}
-	})
-	go func() {
-		t := time.NewTicker(5 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				if _, err := hub.SaveIfDirty(hubPath); err != nil {
-					fmt.Fprintln(os.Stderr, "avairy: persist hub:", err)
-				}
-			}
-		}
-	}()
-
-	// Snapshot the materialized views (task board + blackboard) with the journal seq they reflect,
-	// so a restart replays only the tail after the snapshot instead of the whole journal (DESIGN.md
-	// §10). Persisted on a timer and on clean shutdown.
-	snapshotPath := d.proj.snapshotPath()
-	saveSnapshot := func() {
-		if err := board.SaveSnapshot(snapshotPath, jrnl.Head(), mcpSrv.Board(), mcpSrv.Blackboard()); err != nil {
-			fmt.Fprintln(os.Stderr, "avairy: persist snapshot:", err)
-		}
-	}
-	cleanups = append(cleanups, saveSnapshot)
-	go func() {
-		t := time.NewTicker(30 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				saveSnapshot()
-			}
-		}
-	}()
-	// Seed the canonical hub from the operator's project dir (synced both ways) and, if it's a git
-	// repo, wire history/commit/bundle. Returns the /commit + bundle hooks (nil if no repo).
-	if *workspaceDir != "" {
-		var seedCleanup func()
-		commitFn, bundleFn, seedCleanup = setupSeedWorkspace(ctx, mcpSrv, hub, *workspaceDir, conflictBroker, approvals, jrnl)
-		cleanups = append(cleanups, seedCleanup)
-	}
-	svc.Commit = commitFn // operator /commit over the API/TUI (nil when no git repo)
-
-	core := control.NewCore(hub, jrnl)
-	consults.core = core                 // enable node-targeted consults (#24)
+	core := rs.controlCore()
 	core.RequireClientCert = mtlsEnabled // reject token enrollment; nodes join by mTLS client cert
-	core.Approvals = approvals           // one broker feeds both node agents and the operator TUI
-	core.Bundle = bundleFn               // serve the repo as a bundle for node mirrors (nil if no repo)
-	core.OnConflict = func(agentID, path string, hubVersion uint64, hubContent, yourContent []byte) {
-		body := fmt.Sprintf("CONFLICT on %s — another agent changed it (now hub v%d). Your working copy now has git-style conflict markers (<<<<<<< your edit / ======= / >>>>>>> hub); edit %s to resolve them and remove the markers — it will then sync as the next version. (Or submit a merge directly with resolve_conflict.)",
-			path, hubVersion, path)
-		b.Publish("avairy", bus.Agent(agentID), body, agent.DeliverySteer)
-	}
-	// A node's first-sync (startup) conflicts have no owning agent — surface the operator's choice
-	// (resync / resolve / overview) on the Conflicts surface; the verdict rides back to the node on
-	// its heartbeat (#21). One entry per node; Path carries the node id.
-	core.OnNodeConflict = func(nodeID, summary string, paths []string) {
-		conflictBroker.Raise(control.OperatorConflict{Path: nodeID, Source: "node-startup", Detail: summary})
-	}
-	svc.NodeDirective = core.SetNodeDirective
-	// Reconfigure routing: a core-local agent's supervisor directly, else queue it for the node whose
-	// id matches the agent (delivered on its next heartbeat).
-	svc.ReconfigureAgent = func(agentID, rcModel, rcEffort string) {
-		if sup := localAgents.get(agentID); sup != nil {
-			sup.Reconfigure(rcModel, rcEffort)
-			return
-		}
-		core.QueueReconfigure(agentID, control.ReconfigureCommand{AgentID: agentID, Model: rcModel, Effort: rcEffort})
-	}
-	// Compact routing: a core-local agent's supervisor directly, else queue it for the matching node.
-	svc.CompactAgent = func(agentID string) {
-		if sup := localAgents.get(agentID); sup != nil {
-			sup.Compact()
-			return
-		}
-		core.QueueCompact(agentID)
-	}
-	svc.ClearSessionAgent = func(agentID string) {
-		if sup := localAgents.get(agentID); sup != nil {
-			sup.ClearSession()
-			return
-		}
-		core.QueueClearSession(agentID)
-	}
-	// Reconfigure options for the dialog: core-local agents from their supervisors, plus each
-	// agent-driving node (its modes come from the family, current model/effort from its enroll caps;
-	// model enumeration for nodes is a follow-up, so their picker is free-text for now).
-	svc.AgentConfigs = func() []tui.AgentConfig {
-		out := localConfigs()
-		for _, n := range core.Nodes() {
-			fam := n.Caps["family"]
-			if fam == "" {
-				continue // proxy-only node drives no agent
-			}
-			ad, err := buildAdapter(fam, "", nil)
-			if err != nil {
-				continue
-			}
-			out = append(out, agentConfig(n.ID, ad.Capabilities(), n.Caps["model"], n.Caps["effort"], nil))
-		}
-		return out
-	}
-	// Conflict reconciliation (DESIGN.md §9): agents resolve divergent edits via resolve_conflict
-	// (merged content → next canonical version). For a node agent, also unlock the path so the node
-	// drops its stale markers and pulls the merged content (#22).
-	mcpSrv.EnableConflicts(func(agentID, path string, content []byte) (uint64, error) {
-		v := hub.Resolve(agentID, path, content).Version
-		core.ResolveNodeConflict(agentID, path)
-		return v, nil
-	})
-	// list_conflicts (#22): the agent's authoritative conflicted-file list, from what its node
-	// reports on heartbeat — so it never greps for markers (agent id == node id).
-	mcpSrv.EnableConflictList(core.NodeConflicts)
-	// When a node enrolls, register its agent on the bus (identity, caps, inbox); deliver that
-	// agent's inbound bus messages back over the control channel.
-	core.OnEnroll = func(nodeID string, caps map[string]string) {
-		mcpSrv.RegisterAgent(nodeID, mcp.AgentRoles(nodeID, caps), caps) // node id == agent's bus identity
-	}
-	core.OnForget = func(nodeID string) {
-		mcpSrv.Unregister(nodeID) // ephemeral node dropped on disconnect → remove its agent from the roster
-	}
-	core.InboxDrainer = func(agentID string) []control.InboxMessage {
-		var out []control.InboxMessage
-		for _, m := range mcpSrv.DrainInbox(agentID) {
-			out = append(out, control.InboxMessage{ID: m.ID, From: m.From, Body: m.Body, Delivery: string(m.Delivery), Interrupt: m.Interrupt, NoWake: m.NoWake, ToKind: string(m.To.Kind)})
-		}
-		return out
-	}
+
 	// One listener serves all three planes (shared TLS): /mcp → the MCP bus (remote nodes' proxies
 	// reach it here over mTLS — no separate bus port); /operator/* → remote TUI/web clients;
 	// everything else → the node control channel (enroll/heartbeat/sync). Local agents on core use
 	// the plain loopback bus instead; only remote nodes hit /mcp here.
-	rootHandler := func() http.Handler {
-		mux := http.NewServeMux()
-		mux.Handle(mcp.EndpointPath, mcpSrv.HTTPHandler())
-		mux.Handle("/operator/", operator.NewServer(svc, opToken, *web).Handler())
-		mux.Handle("/", core.Handler())
-		return mux
-	}
+	mux := http.NewServeMux()
+	mux.Handle(mcp.EndpointPath, rs.mcpHandler())
+	mux.Handle(mcp.EndpointPath+"/", rs.mcpHandler())
+	mux.Handle("/operator/", rs.operatorHandler())
+	mux.Handle("/", core.Handler())
 	ctrlScheme := "http"
-	ctrlSrv := &http.Server{Addr: bindAddr, Handler: rootHandler(), ErrorLog: httpLog}
+	ctrlSrv := &http.Server{Addr: bindAddr, Handler: mux, ErrorLog: httpLog}
 	serve := func() error {
 		return ctrlSrv.ListenAndServe()
 	}
@@ -632,7 +396,7 @@ func serveControlAPI(d controlDeps) func() {
 	// A remote operator attaches the same TUI from another machine. Bundle core URL + CA + the
 	// operator token into one .avairy/operator-join string so `avairy tui connect --join-file` is a
 	// single argument. (For mTLS, `core add-operator` mints a cert-carrying join instead.)
-	operatorJoinFile = filepath.Join(".avairy", "operator-join")
+	operatorJoinFile := filepath.Join(".avairy", "operator-join")
 	_ = os.WriteFile(operatorJoinFile, []byte(control.EncodeJoin(control.JoinBundle{Core: ctrlURL, CA: caPEM, Token: opToken})), 0o600)
 	// The web console URL is only meaningful when --web actually serves the page.
 	webURL := ""
@@ -643,10 +407,9 @@ func serveControlAPI(d controlDeps) func() {
 	if mtlsEnabled {
 		joinFileShown = "" // no token join when token enrollment is off
 	}
-	svc.Control = func() *operator.ControlState {
+	rs.setControl(func() *operator.ControlState {
 		return &operator.ControlState{ControlURL: ctrlURL, BusBase: busBase, Warn: warn, Token: curToken(), JoinFile: joinFileShown, OperatorJoin: operatorJoinFile, WebURL: webURL, MTLSOnly: mtlsEnabled}
-	}
-	svc.NewToken = newTokenFn
+	}, newTokenFn)
 	// Under the TUI's alt-screen, stdout is hidden — so the token/join is shown in the TUI. Only
 	// print here when there's no TUI (headless serve, or a one-shot --send).
 	if *headless || *send != "" {
@@ -660,12 +423,6 @@ func serveControlAPI(d controlDeps) func() {
 		}
 		if warn != "" {
 			fmt.Println("warning:", warn)
-		}
-	}
-
-	return func() {
-		for i := len(cleanups) - 1; i >= 0; i-- {
-			cleanups[i]()
 		}
 	}
 }
@@ -786,7 +543,7 @@ func startFacilitator(ctx context.Context, b *bus.Bus, mcpSrv *mcp.Server, bd *b
 
 // startCostMonitor folds per-agent/total spend off the journal and, when a cap is crossed, journals
 // a budget_exceeded event (surfaced in the consoles) and interrupts the runaway (#26).
-func startCostMonitor(jrnl journal.Log, b *bus.Bus, agentBudget, totalBudget float64) {
+func startCostMonitor(jrnl journal.Log, b *bus.Bus, agentBudget, totalBudget float64) (stop func()) {
 	mon := cost.New(agentBudget, totalBudget)
 	mon.OnExceed = func(agentID, scope string, spent float64) {
 		actor := agentID
@@ -802,8 +559,9 @@ func startCostMonitor(jrnl journal.Log, b *bus.Bus, agentBudget, totalBudget flo
 			b.Interrupt("avairy", bus.Broadcast())
 		}
 	}
-	sub, _ := jrnl.Subscribe()
+	sub, unsubscribe := jrnl.Subscribe()
 	go mon.Run(sub)
+	return unsubscribe
 }
 
 // startFacilitatorDispatch handles @facilitator requests: triage via the dispatch cascade (rules,
@@ -1005,7 +763,10 @@ type consultMgr struct {
 	approvals *control.Approvals
 	mcpSrv    *mcp.Server
 	gateEdits bool
-	core      *control.Core // set when the control API is up; needed for node-targeted consults
+	// ch is the project's control channel (set when the control API is up) and nodeOnline reports
+	// whether a node is live; both are needed for node-targeted consults.
+	ch         *control.Channel
+	nodeOnline func(nodeID string) bool
 
 	mu     sync.Mutex
 	cancel map[string]context.CancelFunc // id -> cancel (core-local consults only)
@@ -1044,15 +805,15 @@ func (cm *consultMgr) Open(target, family string) (string, error) {
 // openOnNode registers the consult on the bus and queues an open command for the node, which spawns
 // it (with that OS/filesystem) and wires it to the bus on its next heartbeat (#24).
 func (cm *consultMgr) openOnNode(node, family string) (string, error) {
-	if cm.core == nil {
+	if cm.ch == nil {
 		return "", fmt.Errorf("node-targeted consults need the control API (--advertise)")
 	}
-	if !cm.core.NodeOnline(node) {
+	if !cm.nodeOnline(node) {
 		return "", fmt.Errorf("node %q is not online", node)
 	}
 	id := cm.assignID("consult-" + node)
 	cm.mcpSrv.RegisterAgent(id, []string{"consult"}, map[string]string{"ephemeral": "true"})
-	cm.core.QueueConsult(node, control.ConsultCommand{ID: id, Action: "open", Family: family})
+	cm.ch.QueueConsult(node, control.ConsultCommand{ID: id, Action: "open", Family: family})
 	cm.mu.Lock()
 	cm.node[id] = node
 	cm.mu.Unlock()
@@ -1073,8 +834,8 @@ func (cm *consultMgr) Close(id string) bool {
 	switch {
 	case cancel != nil: // core-local
 		cancel()
-	case node != "" && cm.core != nil: // on a node
-		cm.core.QueueConsult(node, control.ConsultCommand{ID: id, Action: "close"})
+	case node != "" && cm.ch != nil: // on a node
+		cm.ch.QueueConsult(node, control.ConsultCommand{ID: id, Action: "close"})
 	default:
 		return false
 	}

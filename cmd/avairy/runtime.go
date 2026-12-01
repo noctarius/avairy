@@ -1,0 +1,512 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"avairy/internal/agent"
+	"avairy/internal/board"
+	"avairy/internal/bus"
+	"avairy/internal/control"
+	"avairy/internal/index"
+	"avairy/internal/journal"
+	"avairy/internal/mcp"
+	"avairy/internal/operator"
+	"avairy/internal/project"
+	"avairy/internal/tui"
+	"avairy/internal/workspace"
+)
+
+// runtimeDeps is the core-wide configuration every project runtime is built from.
+type runtimeDeps struct {
+	store       *project.Store
+	family      string
+	model       string
+	gateEdits   bool
+	budget      float64
+	agentBudget float64
+	realAgents  bool   // an LLM-backed fresh look / dispatch picker may spend credits
+	controlOn   bool   // the node control API is served: projects get a hub, seed sync and a channel
+	opToken     string // operator API token
+	web         bool   // serve the browser console
+	httpLog     *log.Logger
+	localBase   string // http://127.0.0.1:<port>: the loopback bus + operator API
+}
+
+// projectRuntime is one running project on core: its state (coreProject) plus everything that
+// works on it — approvals, owner-less conflicts, operator services, consults, facilitator,
+// dispatch, cost monitor, journal index and, when nodes can connect, the canonical hub, seed sync,
+// git and its control channel.
+type projectRuntime struct {
+	*coreProject
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	approvals *control.Approvals
+	conflicts *control.Conflicts
+	svc       *operator.Services
+	op        http.Handler // the project's operator API
+	mcpHTTP   http.Handler // the project's MCP bus endpoint
+	consults  *consultMgr
+	channel   *control.Channel // nil when the control API isn't served
+
+	cleanups []func() // run in reverse on stop
+}
+
+// busURL is where core-local agents (live alice, consults) reach this project's bus.
+func (rt *projectRuntime) busURL(base string) string {
+	return base + mcp.EndpointPath + "/" + rt.meta.ID
+}
+
+// runtimes holds the running projects. The primary is the project the attached TUI shows and that
+// requests naming no project go to; it can't be archived while core runs.
+type runtimes struct {
+	deps runtimeDeps
+	root context.Context
+
+	mu       sync.Mutex
+	m        map[string]*projectRuntime
+	primary  string
+	core     *control.Core                 // set when the first project starts with controlOn
+	control  func() *operator.ControlState // set once the control API is up
+	newToken func() string                 // rotate the enrollment token; nil when token joins are off
+}
+
+func newRuntimes(ctx context.Context, deps runtimeDeps) *runtimes {
+	return &runtimes{deps: deps, root: ctx, m: map[string]*projectRuntime{}}
+}
+
+func (rs *runtimes) get(id string) *projectRuntime {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if id == "" {
+		id = rs.primary
+	}
+	return rs.m[id]
+}
+
+func (rs *runtimes) all() []*projectRuntime {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	out := make([]*projectRuntime, 0, len(rs.m))
+	for _, rt := range rs.m {
+		out = append(out, rt)
+	}
+	return out
+}
+
+func (rs *runtimes) controlCore() *control.Core {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.core
+}
+
+// isPrimary reports whether id is the primary project (backs Services.ProjectOpen).
+func (rs *runtimes) isPrimary(id string) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return id == rs.primary
+}
+
+// setControl publishes the control API's state and token rotation to every project's operator
+// services (including ones started later).
+func (rs *runtimes) setControl(state func() *operator.ControlState, newToken func() string) {
+	rs.mu.Lock()
+	rs.control, rs.newToken = state, newToken
+	rts := make([]*projectRuntime, 0, len(rs.m))
+	for _, rt := range rs.m {
+		rts = append(rts, rt)
+	}
+	rs.mu.Unlock()
+	for _, rt := range rts {
+		rt.svc.NewToken = newToken
+	}
+}
+
+func (rs *runtimes) controlState() *operator.ControlState {
+	rs.mu.Lock()
+	f := rs.control
+	rs.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	return f()
+}
+
+// startAll starts every active project; the primary must already run.
+func (rs *runtimes) startAll() {
+	for _, m := range rs.deps.store.List() {
+		if m.Archived || rs.get(m.ID) != nil {
+			continue
+		}
+		if _, err := rs.start(m); err != nil {
+			rs.deps.httpLog.Printf("avairy: project %s not started: %v", m.ID, err)
+		}
+	}
+}
+
+// projectChanged keeps the running set in step with the registry: a created or unarchived project
+// starts, an archived or deleted one stops.
+func (rs *runtimes) projectChanged(event string, m project.Meta) {
+	switch event {
+	case "project_created", "project_unarchived":
+		if rs.get(m.ID) == nil {
+			if _, err := rs.start(m); err != nil {
+				rs.deps.httpLog.Printf("avairy: start project %s: %v", m.ID, err)
+			}
+		}
+	case "project_archived", "project_deleted":
+		rs.stop(m.ID)
+	}
+}
+
+// stop shuts project id's runtime down: unroutes it, cancels its goroutines and persists/closes its
+// state.
+func (rs *runtimes) stop(id string) {
+	rs.mu.Lock()
+	rt := rs.m[id]
+	delete(rs.m, id)
+	core := rs.core
+	rs.mu.Unlock()
+	if rt == nil {
+		return
+	}
+	if core != nil {
+		core.RemoveChannel(id)
+	}
+	rt.cancel()
+	for i := len(rt.cleanups) - 1; i >= 0; i-- {
+		rt.cleanups[i]()
+	}
+}
+
+// stopAll stops every project (at core shutdown).
+func (rs *runtimes) stopAll() {
+	for _, rt := range rs.all() {
+		rs.stop(rt.meta.ID)
+	}
+}
+
+// start opens project m and wires everything that runs on it. The first project started becomes the
+// primary.
+func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
+	d := rs.deps
+	p, err := openCoreProject(d.store, m)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(rs.root)
+	rt := &projectRuntime{coreProject: p, ctx: ctx, cancel: cancel}
+	rt.cleanups = append(rt.cleanups, p.Close) // runs last
+	id, jrnl, b, bd, mcpSrv := m.ID, p.jrnl, p.bus, p.board, p.mcpSrv
+	rt.mcpHTTP = mcpSrv.HTTPHandler()
+
+	// fresh_look: any agent can request a clean-context second opinion (DESIGN.md §8).
+	mcpSrv.EnableFreshLook(makeFreshLook(d.family, d.model, bd, mcpSrv.Blackboard()))
+
+	// Human-in-the-loop gating broker (DESIGN.md §7): gated actions from any agent (local or
+	// via a node) block here until the operator allows/denies them in the TUI. Journaling the
+	// lifecycle both audits it and wakes the TUI to refresh its approvals view. The wait is
+	// bounded (just under the node hook's 300s timeout) and fails closed.
+	rt.approvals = control.NewApprovals(280 * time.Second)
+	rt.approvals.OnRequest = func(a control.Approval) {
+		jrnl.Append(journal.KindSystem, a.AgentID, map[string]any{"event": "approval_requested", "id": a.ID, "kind": a.Kind, "summary": a.Summary})
+	}
+	rt.approvals.OnResolve = func(a control.Approval, decision string) {
+		jrnl.Append(journal.KindSystem, a.AgentID, map[string]any{"event": "approval_resolved", "id": a.ID, "kind": a.Kind, "summary": a.Summary, "decision": decision})
+	}
+
+	// Owner-less conflicts (DESIGN.md §9, item #19): the operator's seed workspace diverging from a
+	// node's edit (or a git conflict) has no agent to hand it to, so it surfaces in the TUI Conflicts
+	// view. Journaling the lifecycle wakes the TUI to refresh.
+	rt.conflicts = control.NewConflicts()
+	rt.conflicts.OnRaise = func(oc control.OperatorConflict) {
+		jrnl.Append(journal.KindSystem, "core", map[string]any{"event": "conflict_raised", "id": oc.ID, "path": oc.Path, "source": oc.Source})
+	}
+	rt.conflicts.OnResolve = func(oc control.OperatorConflict, decision string) {
+		jrnl.Append(journal.KindSystem, "core", map[string]any{"event": "conflict_resolved", "id": oc.ID, "path": oc.Path, "decision": decision})
+	}
+
+	// The project's operator surface (#18): it yields both the in-process TUI deps (svc.Deps) and
+	// the remote operator API.
+	svc := &operator.Services{
+		Journal: jrnl, Roster: rosterOf(mcpSrv), Tasks: bd.List,
+		Notes:     func() []board.Note { return mcpSrv.Blackboard().Read("") }, // blackboard view (#27)
+		Approvals: rt.approvals, Conflicts: rt.conflicts, Bus: b,
+		Projects: d.store,
+	}
+	rt.svc = svc
+	svc.ProjectOpen = rs.isPrimary
+	svc.ProjectChanged = rs.projectChanged
+	svc.Control = rs.controlState
+	rs.mu.Lock()
+	svc.NewToken = rs.newToken
+	rs.mu.Unlock()
+	// Agent commands go to a core-local agent's supervisor directly, else to the node whose id
+	// matches the agent, on this project's channel (delivered on its next heartbeat).
+	svc.ReconfigureAgent = func(agentID, rcModel, rcEffort string) {
+		if sup := localAgents.get(agentID); sup != nil {
+			sup.Reconfigure(rcModel, rcEffort)
+		} else if rt.channel != nil {
+			rt.channel.QueueReconfigure(agentID, control.ReconfigureCommand{AgentID: agentID, Model: rcModel, Effort: rcEffort})
+		}
+	}
+	svc.CompactAgent = func(agentID string) {
+		if sup := localAgents.get(agentID); sup != nil {
+			sup.Compact()
+		} else if rt.channel != nil {
+			rt.channel.QueueCompact(agentID)
+		}
+	}
+	svc.ClearSessionAgent = func(agentID string) {
+		if sup := localAgents.get(agentID); sup != nil {
+			sup.ClearSession()
+		} else if rt.channel != nil {
+			rt.channel.QueueClearSession(agentID)
+		}
+	}
+	svc.AgentConfigs = func() []tui.AgentConfig {
+		return rs.agentConfigs(rt)
+	}
+
+	// Snapshot the materialized views (task board + blackboard) with the journal seq they reflect,
+	// so a restart replays only the tail after the snapshot instead of the whole journal (DESIGN.md
+	// §10). Persisted on a timer and on stop.
+	saveSnapshot := func() {
+		if err := board.SaveSnapshot(p.snapshotPath(), jrnl.Head(), bd, mcpSrv.Blackboard()); err != nil {
+			d.httpLog.Printf("avairy: project %s: persist snapshot: %v", id, err)
+		}
+	}
+	rt.cleanups = append(rt.cleanups, saveSnapshot)
+	go every(ctx, 30*time.Second, saveSnapshot)
+
+	// Queryable SQLite projection of the journal (DESIGN.md §10): search over message/agent content
+	// and a seq→segment map for locating old records in the cold archive. Fail-soft — the JSONL
+	// segments remain the source of truth, so a DB failure just disables querying.
+	if ix, err := index.Open(p.indexPath()); err != nil {
+		d.httpLog.Printf("avairy: project %s: open journal index (search disabled): %v", id, err)
+	} else {
+		svc.JournalIndex = ix
+		go ix.Run(ctx, p.dir, jrnl)
+		rt.cleanups = append(rt.cleanups, func() {
+			ix.Close()
+		})
+	}
+
+	// Operator-spawned ephemeral consult agents (#24), on this project's bus.
+	rt.consults = &consultMgr{
+		ctx: ctx, family: d.family, model: d.model, busURL: rt.busURL(d.localBase), b: b, jrnl: jrnl,
+		approvals: rt.approvals, mcpSrv: mcpSrv, gateEdits: d.gateEdits, nodeOnline: rs.nodeOnline,
+		cancel: map[string]context.CancelFunc{}, node: map[string]string{}, used: map[string]bool{},
+	}
+	svc.Consult = rt.consults.Open
+	svc.CloseConsult = rt.consults.Close
+
+	// Background services: the facilitator nudges stuck agents and routes @facilitator requests; the
+	// cost monitor enforces budgets.
+	startFacilitator(ctx, b, mcpSrv, bd, jrnl, d.realAgents, d.family, d.model)
+	rt.cleanups = append(rt.cleanups, startCostMonitor(jrnl, b, d.agentBudget, d.budget))
+	startFacilitatorDispatch(ctx, b, mcpSrv, jrnl, d.realAgents, d.family, d.model)
+
+	if d.controlOn {
+		rs.wireControl(rt)
+	}
+	rt.op = operator.NewServer(svc, d.opToken, d.web).Handler()
+
+	rs.mu.Lock()
+	if rs.primary == "" {
+		rs.primary = id
+	}
+	rs.m[id] = rt
+	rs.mu.Unlock()
+	return rt, nil
+}
+
+// wireControl gives a project what remote nodes need: the canonical hub (restored from disk and
+// persisted), seed sync of the project dir (with git history/commit/bundle when it's a repo), and
+// its control channel, registered on the shared control.Core.
+func (rs *runtimes) wireControl(rt *projectRuntime) {
+	d := rs.deps
+	ctx, id, jrnl, b, mcpSrv := rt.ctx, rt.meta.ID, rt.jrnl, rt.bus, rt.mcpSrv
+
+	// Restore the canonical hub from disk so a core restart doesn't lose state (DESIGN.md §9);
+	// persist it periodically and on stop.
+	hub, err := workspace.LoadHub(rt.hubPath())
+	if err != nil {
+		d.httpLog.Printf("avairy: project %s: load hub (starting empty): %v", id, err)
+		hub = workspace.NewHub()
+	}
+	rt.cleanups = append(rt.cleanups, func() {
+		if err := hub.Save(rt.hubPath()); err != nil {
+			d.httpLog.Printf("avairy: project %s: persist hub: %v", id, err)
+		}
+	})
+	go every(ctx, 5*time.Second, func() {
+		if _, err := hub.SaveIfDirty(rt.hubPath()); err != nil {
+			d.httpLog.Printf("avairy: project %s: persist hub: %v", id, err)
+		}
+	})
+
+	// Seed the canonical hub from the project dir (synced both ways) and, if it's a git repo, wire
+	// history/commit/bundle.
+	commitFn, bundleFn, seedCleanup := setupSeedWorkspace(ctx, mcpSrv, hub, rt.workDir, rt.conflicts, rt.approvals, jrnl)
+	rt.cleanups = append(rt.cleanups, seedCleanup)
+	rt.svc.Commit = commitFn // operator /commit over the API/TUI (nil when no git repo)
+
+	ch := control.NewChannel(id, hub, jrnl)
+	rt.channel = ch
+	ch.Approvals = rt.approvals // one broker feeds both node agents and the operator TUI
+	ch.Bundle = bundleFn        // serve the repo as a bundle for node mirrors (nil if no repo)
+	ch.OnConflict = func(agentID, path string, hubVersion uint64, hubContent, yourContent []byte) {
+		body := fmt.Sprintf("CONFLICT on %s — another agent changed it (now hub v%d). Your working copy now has git-style conflict markers (<<<<<<< your edit / ======= / >>>>>>> hub); edit %s to resolve them and remove the markers — it will then sync as the next version. (Or submit a merge directly with resolve_conflict.)",
+			path, hubVersion, path)
+		b.Publish("avairy", bus.Agent(agentID), body, agent.DeliverySteer)
+	}
+	// A node's first-sync (startup) conflicts have no owning agent — surface the operator's choice
+	// (resync / resolve / overview) on the Conflicts surface; the verdict rides back to the node on
+	// its heartbeat (#21). One entry per node; Path carries the node id.
+	ch.OnNodeConflict = func(nodeID, summary string, paths []string) {
+		rt.conflicts.Raise(control.OperatorConflict{Path: nodeID, Source: "node-startup", Detail: summary})
+	}
+	rt.svc.NodeDirective = ch.SetNodeDirective
+	// Conflict reconciliation (DESIGN.md §9): agents resolve divergent edits via resolve_conflict
+	// (merged content → next canonical version). For a node agent, also unlock the path so the node
+	// drops its stale markers and pulls the merged content (#22).
+	mcpSrv.EnableConflicts(func(agentID, path string, content []byte) (uint64, error) {
+		v := hub.Resolve(agentID, path, content).Version
+		ch.ResolveNodeConflict(agentID, path)
+		return v, nil
+	})
+	// list_conflicts (#22): the agent's authoritative conflicted-file list, from what its node
+	// reports on heartbeat — so it never greps for markers (agent id == node id).
+	mcpSrv.EnableConflictList(ch.NodeConflicts)
+	// When a node enrolls into this project, register its agent on the project's bus (identity,
+	// caps, inbox); deliver that agent's inbound bus messages back over the control channel.
+	ch.OnEnroll = func(nodeID string, caps map[string]string) {
+		mcpSrv.RegisterAgent(nodeID, mcp.AgentRoles(nodeID, caps), caps) // node id == agent's bus identity
+	}
+	ch.OnForget = func(nodeID string) {
+		mcpSrv.Unregister(nodeID) // ephemeral node dropped on disconnect → remove its agent from the roster
+	}
+	ch.InboxDrainer = func(agentID string) []control.InboxMessage {
+		var out []control.InboxMessage
+		for _, m := range mcpSrv.DrainInbox(agentID) {
+			out = append(out, control.InboxMessage{ID: m.ID, From: m.From, Body: m.Body, Delivery: string(m.Delivery), Interrupt: m.Interrupt, NoWake: m.NoWake, ToKind: string(m.To.Kind)})
+		}
+		return out
+	}
+	rt.consults.ch = ch // enable node-targeted consults (#24)
+
+	rs.mu.Lock()
+	if rs.core == nil {
+		rs.core = control.NewCoreFor(ch) // the first project started is the primary
+	} else {
+		rs.core.AddChannel(ch)
+	}
+	rs.mu.Unlock()
+}
+
+// nodeOnline reports whether a node is enrolled and live (false when nodes can't connect).
+func (rs *runtimes) nodeOnline(nodeID string) bool {
+	core := rs.controlCore()
+	return core != nil && core.NodeOnline(nodeID)
+}
+
+// agentConfigs builds the reconfigure options for a project's agents: its core-local agents (from
+// their supervisors) plus each agent-driving node attached to it (modes from the family, current
+// model/effort from its enroll caps; node model enumeration is a follow-up, so their picker is
+// free-text for now).
+func (rs *runtimes) agentConfigs(rt *projectRuntime) []tui.AgentConfig {
+	roster := rosterOf(rt.mcpSrv)()
+	var out []tui.AgentConfig
+	for _, c := range localConfigs() {
+		if slices.Contains(roster, c.Agent) {
+			out = append(out, c)
+		}
+	}
+	core := rs.controlCore()
+	if core == nil {
+		return out
+	}
+	for _, n := range core.Nodes() {
+		fam := n.Caps["family"]
+		if fam == "" || !slices.Contains(n.Projects, rt.meta.ID) {
+			continue // proxy-only node, or not working in this project
+		}
+		ad, err := buildAdapter(fam, "", nil)
+		if err != nil {
+			continue
+		}
+		out = append(out, agentConfig(n.ID, ad.Capabilities(), n.Caps["model"], n.Caps["effort"], nil))
+	}
+	return out
+}
+
+// mcpHandler serves the MCP bus: /mcp is the primary project's, /mcp/<id> project id's.
+func (rs *runtimes) mcpHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc(mcp.EndpointPath, func(w http.ResponseWriter, r *http.Request) {
+		rs.serveMCP("", w, r)
+	})
+	mux.HandleFunc(mcp.EndpointPath+"/{project}", func(w http.ResponseWriter, r *http.Request) {
+		rs.serveMCP(r.PathValue("project"), w, r)
+	})
+	return mux
+}
+
+func (rs *runtimes) serveMCP(id string, w http.ResponseWriter, r *http.Request) {
+	rt := rs.get(id)
+	if rt == nil {
+		http.Error(w, "unknown or stopped project "+id, http.StatusNotFound)
+		return
+	}
+	rt.mcpHTTP.ServeHTTP(w, r)
+}
+
+// operatorHandler serves the operator API of the project a request names (X-Avairy-Project header,
+// or ?project= for the browser's EventSource); none → the primary project.
+func (rs *runtimes) operatorHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get(control.HeaderProject)
+		if id == "" {
+			id = r.URL.Query().Get("project")
+		}
+		rt := rs.get(id)
+		if rt == nil {
+			http.Error(w, "unknown or stopped project "+id, http.StatusNotFound)
+			return
+		}
+		rt.op.ServeHTTP(w, r)
+	})
+}
+
+// rosterOf lists the agent ids registered on a project's bus.
+func rosterOf(mcpSrv *mcp.Server) func() []string {
+	return func() []string {
+		metas := mcpSrv.AgentList()
+		ids := make([]string, 0, len(metas))
+		for _, mm := range metas {
+			ids = append(ids, mm.ID)
+		}
+		return ids
+	}
+}
+
+// every runs fn on each tick of interval until ctx is cancelled.
+func every(ctx context.Context, interval time.Duration, fn func()) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			fn()
+		}
+	}
+}

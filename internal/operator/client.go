@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"avairy/internal/board"
+	"avairy/internal/control"
 	"avairy/internal/journal"
 	"avairy/internal/tui"
 )
@@ -23,10 +24,11 @@ import (
 // It keeps a local journal (fed by the SSE stream) and a small state cache (tasks/approvals/
 // conflicts/roster/control) refreshed whenever a relevant record arrives.
 type Client struct {
-	base  string
-	token string
-	http  *http.Client
-	jrnl  *journal.Memory
+	base    string
+	token   string
+	project string // sent as X-Avairy-Project; "" → core's primary project
+	http    *http.Client
+	jrnl    *journal.Memory
 
 	mu    sync.Mutex
 	state State
@@ -38,15 +40,21 @@ type Client struct {
 // leaves a goroutine streaming live updates until ctx is cancelled. httpClient carries the TLS trust
 // (build it from a join bundle or -ca); token authenticates (empty if the API is open).
 func Connect(ctx context.Context, coreURL, token string, httpClient *http.Client) (*Client, error) {
+	return ConnectProject(ctx, coreURL, token, "", httpClient)
+}
+
+// ConnectProject is Connect for one of core's projects ("" → its primary project).
+func ConnectProject(ctx context.Context, coreURL, token, project string, httpClient *http.Client) (*Client, error) {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
 	c := &Client{
-		base:  trimBase(coreURL),
-		token: token,
-		http:  httpClient,
-		jrnl:  journal.NewMemory(),
-		seen:  make(map[uint64]bool),
+		base:    trimBase(coreURL),
+		token:   token,
+		project: project,
+		http:    httpClient,
+		jrnl:    journal.NewMemory(),
+		seen:    make(map[uint64]bool),
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+PathStream, nil)
@@ -79,6 +87,9 @@ func Connect(ctx context.Context, coreURL, token string, httpClient *http.Client
 func (c *Client) authHeader(req *http.Request) {
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if c.project != "" {
+		req.Header.Set(control.HeaderProject, c.project)
 	}
 }
 
