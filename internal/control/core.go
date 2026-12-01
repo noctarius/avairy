@@ -50,6 +50,9 @@ type Core struct {
 	// (its node id in the SAN). Set with -mtls-only — once every node authenticates by certificate,
 	// the shared enrollment token is just a weaker credential to leak, so lock it off.
 	RequireClientCert bool
+	// Journal, if set, is core's project-independent journal: node enrollment, liveness and
+	// attach/detach are recorded there too (each project's journal gets its own copy).
+	Journal journal.Log
 
 	mu       sync.Mutex
 	pending  string            // current operator-facing token (hand to the next node)
@@ -149,6 +152,7 @@ func (c *Core) Attach(nodeID, id string) error {
 		ch.OnEnroll(nodeID, caps)
 	}
 	ch.jrnl.Append(journal.KindSystem, nodeID, map[string]any{"event": "node_attached", "project": ch.ID})
+	c.journalCore(nodeID, map[string]any{"event": "node_attached", "project": ch.ID})
 	return nil
 }
 
@@ -175,7 +179,15 @@ func (c *Core) Detach(nodeID, id string) error {
 	c.mu.Unlock()
 	ch.forgetNode(nodeID)
 	ch.jrnl.Append(journal.KindSystem, nodeID, map[string]any{"event": "node_detached", "project": ch.ID})
+	c.journalCore(nodeID, map[string]any{"event": "node_detached", "project": ch.ID})
 	return nil
+}
+
+// journalCore records a node event in core's project-independent journal, if any.
+func (c *Core) journalCore(actor string, data map[string]any) {
+	if c.Journal != nil {
+		c.Journal.Append(journal.KindSystem, actor, data)
+	}
 }
 
 // nodeProjects returns the projects a node is attached to (never nil).
@@ -357,6 +369,7 @@ func (c *Core) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	if rejoin {
 		event = "node_rejoined"
 	}
+	c.journalCore(req.NodeID, map[string]any{"event": event, "os": req.OS, "caps": req.Caps, "projects": ids})
 	for _, ch := range chans {
 		// Register the agent on the project's bus BEFORE journaling the enrollment: the journal
 		// record wakes the operator's roster refresh, so if it ran first the refresh could read an
@@ -488,6 +501,7 @@ func (c *Core) sweepLiveness() {
 	}
 	c.mu.Unlock()
 	for _, ch := range changes {
+		c.journalCore(ch.id, map[string]any{"event": ch.event})
 		for _, pc := range ch.chans {
 			if ch.forget {
 				pc.forgetNode(ch.id) // unregister the agent from the project's bus/roster

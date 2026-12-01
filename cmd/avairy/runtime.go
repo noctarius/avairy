@@ -36,7 +36,8 @@ type runtimeDeps struct {
 	opToken     string // operator API token
 	web         bool   // serve the browser console
 	httpLog     *log.Logger
-	localBase   string // http://127.0.0.1:<port>: the loopback bus + operator API
+	localBase   string      // http://127.0.0.1:<port>: the loopback bus + operator API
+	coreJournal journal.Log // core-wide audit trail (nil → not recorded)
 }
 
 // projectRuntime is one running project on core: its state (coreProject) plus everything that
@@ -255,7 +256,7 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 		Journal: jrnl, Roster: rosterOf(mcpSrv), Tasks: bd.List,
 		Notes:     func() []board.Note { return mcpSrv.Blackboard().Read("") }, // blackboard view (#27)
 		Approvals: fleetApprovals{rs: rs, own: id}, Conflicts: rt.conflicts, Bus: b,
-		Projects: d.store,
+		Projects: d.store, CoreJournal: d.coreJournal,
 	}
 	rt.svc = svc
 	svc.ProjectOpen = rs.isPrimary
@@ -435,6 +436,7 @@ func (rs *runtimes) wireControl(rt *projectRuntime) {
 	rs.mu.Lock()
 	if rs.core == nil {
 		rs.core = control.NewCoreFor(ch) // the first project started is the primary
+		rs.core.Journal = d.coreJournal
 	} else {
 		rs.core.AddChannel(ch)
 	}

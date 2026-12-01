@@ -198,3 +198,35 @@ func openCoreProject(store *project.Store, m project.Meta) (*coreProject, error)
 	}
 	return p, nil
 }
+
+// coreJournalCapacity is the live tail kept of the core-wide journal.
+const coreJournalCapacity = 2000
+
+// openCoreJournal opens the core-wide journal (.avairy/core/): the audit trail of what isn't any
+// one project's — project lifecycle, node attach/detach, node enroll/offline. It resumes its
+// sequence from the on-disk tail. nil if it can't be opened (callers treat it as optional).
+func openCoreJournal() *journal.File {
+	dir := filepath.Join(project.StateDirName, "core")
+	f, err := journal.OpenFile(filepath.Join(dir, journal.HotName))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "avairy: open core journal (not recorded):", err)
+		return nil
+	}
+	f.Memory.SetCapacity(coreJournalCapacity)
+	var from uint64
+	if head, _ := journal.HeadSeq(dir); head > coreJournalCapacity {
+		from = head - coreJournalCapacity
+	}
+	tail, _ := journal.ReadSegmentsSince(dir, from)
+	f.Memory.Restore(decodeRecords(tail))
+	return f
+}
+
+// logOf turns an optional *journal.File into a journal.Log that is nil when the file is (avoiding a
+// non-nil interface holding a nil pointer).
+func logOf(f *journal.File) journal.Log {
+	if f == nil {
+		return nil
+	}
+	return f
+}
