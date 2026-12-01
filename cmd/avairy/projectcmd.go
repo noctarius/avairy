@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/urfave/cli/v3"
 
@@ -31,6 +33,7 @@ type projectAPI interface {
 	UnarchiveProject(id string) (project.Meta, error)
 	DeleteProject(id string, purgeDir, force bool) error
 	AttachProject(id, agentID string) error
+	ExportProject(ctx context.Context, id string, w io.Writer) error
 	DetachProject(id, agentID string) error
 }
 
@@ -86,6 +89,13 @@ func projectCommand() *cli.Command {
 				Flags: operatorConnFlags(),
 				Action: func(_ context.Context, cmd *cli.Command) error {
 					return withProjectClient(cmd, unarchiveProject)
+				},
+			},
+			{
+				Name: "export", Usage: "save a project as a .tar.gz: its state (journal, board, notes, hub) plus a git bundle of its repo", ArgsUsage: "<id> [file]",
+				Flags: operatorConnFlags(),
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					return withProjectClient(cmd, exportProject)
 				},
 			},
 			{
@@ -315,5 +325,29 @@ func detachProject(cmd *cli.Command, c projectAPI) error {
 		return err
 	}
 	fmt.Printf("detached %s from project %s\n", node, id)
+	return nil
+}
+
+func exportProject(cmd *cli.Command, c projectAPI) error {
+	if n := cmd.Args().Len(); n < 1 || n > 2 {
+		return fmt.Errorf("expected a project id and optionally a file")
+	}
+	id, file := cmd.Args().Get(0), cmd.Args().Get(1)
+	if file == "" {
+		file = id + "-" + time.Now().Format("20060102-150405") + ".tar.gz"
+	}
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := c.ExportProject(context.Background(), id, f); err != nil {
+		f.Close()
+		os.Remove(file)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	fmt.Printf("exported project %s to %s\n", id, file)
 	return nil
 }

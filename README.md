@@ -584,7 +584,8 @@ Run in the workspace root. Uses the core running there, else edits the workspace
 | `set <id> [--name …] [--description …]`                   | Edit display name / description.                                                        |
 | `archive <id>` / `unarchive <id>`                         | Make a project read-only and back (the open one can't be archived).                     |
 | `attach <id> <node>` / `detach <id> <node>`               | Add/remove a project for a node's agent (needs `--advertise`; the node joined with `--project`). |
-| `delete <id> [--purge-dir] [--yes]`                       | Delete an archived project's state; its dir is kept unless `--purge-dir` (never external). |
+| `export <id> [file]`                                      | Save the project as a `.tar.gz`: its state (journal, board, notes, hub) plus a git bundle of its repo. |
+| `delete <id> [--purge-dir [--force]] [--yes]`             | Delete an archived project's state; its dir is kept unless `--purge-dir` (never external; refused with uncommitted/unpushed work unless `--force`). |
 
 ## Project status
 

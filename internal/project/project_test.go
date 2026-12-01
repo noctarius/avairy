@@ -1,8 +1,12 @@
 package project
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -297,5 +301,60 @@ func TestPurgeRefusesUnsavedWork(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.Root(), "api")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("forced purge left the dir: %v", err)
+	}
+}
+
+// An export holds the project's state (not the derived index) and a bundle of its repo.
+func TestExport(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	ctx := context.Background()
+	s := mustOpen(t, t.TempDir())
+	if _, err := s.Create(ctx, Spec{ID: "api", Init: true}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(s.Root(), "api")
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "."}, {"-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "init"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	for _, f := range []string{"journal.jsonl", "snapshot.json", "index.db"} {
+		if err := os.WriteFile(filepath.Join(s.StateDir("api"), f), []byte(f), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	if err := s.Export(ctx, "api", &buf); err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gz)
+	var names []string
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, h.Name)
+	}
+	got := strings.Join(names, ",")
+	for _, want := range []string{"project.json", "journal.jsonl", "snapshot.json", BundleName} {
+		if !strings.Contains(got, want) {
+			t.Errorf("export lacks %s (has %s)", want, got)
+		}
+	}
+	if strings.Contains(got, "index.db") {
+		t.Errorf("export includes the derived index: %s", got)
 	}
 }
