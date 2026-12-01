@@ -283,7 +283,11 @@ func (ch *Channel) handleHeartbeat(nodeID string, w http.ResponseWriter, r *http
 	clear := ch.clears[nodeID]
 	delete(ch.clears, nodeID)
 	ch.mu.Unlock()
-	writeJSON(w, HeartbeatResponse{Directive: dir, Unlock: unlock, Consults: consults, Reconfigures: reconfigs, Compact: compact, ClearSession: clear})
+	projects := []string{}
+	if ch.core != nil {
+		projects = ch.core.nodeProjects(nodeID)
+	}
+	writeJSON(w, HeartbeatResponse{Projects: projects, Directive: dir, Unlock: unlock, Consults: consults, Reconfigures: reconfigs, Compact: compact, ClearSession: clear})
 }
 
 func (ch *Channel) handlePush(nodeID string, w http.ResponseWriter, r *http.Request) {

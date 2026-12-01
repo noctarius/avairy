@@ -64,6 +64,10 @@ type Services struct {
 	// project_* name) — core uses it to start a created/unarchived project and stop an
 	// archived/deleted one.
 	ProjectChanged func(event string, m project.Meta)
+	// AttachAgent / DetachAgent add or remove a project for a node's agent (it then starts/stops a
+	// session for it). nil when nodes can't connect (no control API).
+	AttachAgent func(agentID, projectID string) error
+	DetachAgent func(agentID, projectID string) error
 }
 
 // ApprovalBroker is what the operator surface needs from the gating approvals broker: the pending

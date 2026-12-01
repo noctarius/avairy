@@ -26,6 +26,11 @@ type NodeInfo struct {
 	Ephemeral bool // joined by a temporary token (not a cert): forgotten on disconnect, not kept
 	// Projects are the ids of the project channels the node's agent works in (one session each).
 	Projects []string
+	// MultiProject is true when the node joined naming its projects, so it can run a session per
+	// project and be attached to more; a node that named none syncs a single dir for the primary.
+	MultiProject bool
+	// AllowProjects limits which projects the node may be attached to (empty → any).
+	AllowProjects []string
 }
 
 // Core is the server side of the node↔core channel. It owns what's global to a node — enrollment,
@@ -97,14 +102,95 @@ func (c *Core) AddChannel(ch *Channel) {
 	c.channels[ch.ID] = ch
 }
 
-// RemoveChannel unregisters project id's channel (not the primary): its nodes' requests for it
-// then fail with 404 until it's added again.
+// RemoveChannel unregisters project id's channel (not the primary) and detaches every node from it;
+// the nodes stop their sessions for it on their next heartbeat.
 func (c *Core) RemoveChannel(id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if id != "" && id != c.Channel.ID {
-		delete(c.channels, id)
+	if id == "" || id == c.Channel.ID {
+		return
 	}
+	delete(c.channels, id)
+	for _, n := range c.nodes {
+		n.Projects = slices.DeleteFunc(n.Projects, func(p string) bool {
+			return p == id
+		})
+	}
+}
+
+// Attach adds project id to a node's projects: its agent is registered on the project's bus and the
+// node starts a session for it on its next heartbeat. Only nodes that joined naming their projects
+// (--project) can be attached, and only to projects they allow.
+func (c *Core) Attach(nodeID, id string) error {
+	c.mu.Lock()
+	n := c.nodes[nodeID]
+	ch := c.channelLocked(id)
+	switch {
+	case n == nil:
+		c.mu.Unlock()
+		return fmt.Errorf("unknown node %q", nodeID)
+	case ch == nil:
+		c.mu.Unlock()
+		return fmt.Errorf("unknown or stopped project %q", id)
+	case !n.MultiProject:
+		c.mu.Unlock()
+		return fmt.Errorf("node %q joined without --project, so it syncs a single dir for the primary project; restart it with --project to work in several", nodeID)
+	case !allowed(n.AllowProjects, ch.ID):
+		c.mu.Unlock()
+		return fmt.Errorf("node %q doesn't allow project %q (its --allow-project list: %s)", nodeID, ch.ID, strings.Join(n.AllowProjects, ", "))
+	case slices.Contains(n.Projects, ch.ID):
+		c.mu.Unlock()
+		return nil
+	}
+	n.Projects = append(n.Projects, ch.ID)
+	caps := n.Caps
+	c.mu.Unlock()
+	if ch.OnEnroll != nil {
+		ch.OnEnroll(nodeID, caps)
+	}
+	ch.jrnl.Append(journal.KindSystem, nodeID, map[string]any{"event": "node_attached", "project": ch.ID})
+	return nil
+}
+
+// Detach removes project id from a node's projects: its agent leaves the project's bus and the node
+// stops that session on its next heartbeat (its synced dir is kept).
+func (c *Core) Detach(nodeID, id string) error {
+	c.mu.Lock()
+	n := c.nodes[nodeID]
+	ch := c.channelLocked(id)
+	switch {
+	case n == nil:
+		c.mu.Unlock()
+		return fmt.Errorf("unknown node %q", nodeID)
+	case ch == nil || !slices.Contains(n.Projects, ch.ID):
+		c.mu.Unlock()
+		return fmt.Errorf("node %q isn't attached to project %q", nodeID, id)
+	case !n.MultiProject:
+		c.mu.Unlock()
+		return fmt.Errorf("node %q joined without --project; it can't be detached from its only project", nodeID)
+	}
+	n.Projects = slices.DeleteFunc(n.Projects, func(p string) bool {
+		return p == ch.ID
+	})
+	c.mu.Unlock()
+	ch.forgetNode(nodeID)
+	ch.jrnl.Append(journal.KindSystem, nodeID, map[string]any{"event": "node_detached", "project": ch.ID})
+	return nil
+}
+
+// nodeProjects returns the projects a node is attached to (never nil).
+func (c *Core) nodeProjects(nodeID string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n := c.nodes[nodeID]; n != nil {
+		return append([]string{}, n.Projects...)
+	}
+	return []string{}
+}
+
+// allowed reports whether project id passes an allowlist (empty → anything; "*" → anything).
+func allowed(list []string, id string) bool {
+	return len(list) == 0 || slices.Contains(list, "*") || slices.Contains(list, id)
 }
 
 // ChannelFor returns project id's channel ("" → the primary), or nil if unknown.
@@ -181,6 +267,7 @@ func (c *Core) Handler() http.Handler {
 	mux.Handle(PathApprove, c.auth((*Channel).handleApprove))
 	mux.Handle(PathBundle, c.auth((*Channel).handleBundle))
 	mux.Handle(PathManifest, c.auth((*Channel).handleManifest))
+	mux.HandleFunc(PathNodeHeartbeat, c.handleNodeHeartbeat)
 	return mux
 }
 
@@ -249,7 +336,16 @@ func (c *Core) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	session := randToken()
 	if accepted {
 		c.sessions[session] = req.NodeID
-		c.nodes[req.NodeID] = &NodeInfo{ID: req.NodeID, OS: req.OS, Caps: req.Caps, LastSeen: time.Now(), Live: true, Ephemeral: certID == "", Projects: ids}
+		if prev := c.nodes[req.NodeID]; prev != nil && rejoin && prev.MultiProject && len(req.Projects) > 0 {
+			// A rejoining node keeps what the operator attached it to (if it may still work there).
+			for _, p := range prev.Projects {
+				if ch := c.channelLocked(p); ch != nil && !slices.Contains(ids, p) && allowed(req.AllowProjects, p) {
+					ids = append(ids, p)
+					chans = append(chans, ch)
+				}
+			}
+		}
+		c.nodes[req.NodeID] = &NodeInfo{ID: req.NodeID, OS: req.OS, Caps: req.Caps, LastSeen: time.Now(), Live: true, Ephemeral: certID == "", Projects: ids, MultiProject: len(req.Projects) > 0, AllowProjects: req.AllowProjects}
 	}
 	c.mu.Unlock()
 	if !accepted {
@@ -313,6 +409,22 @@ func (c *Core) auth(h func(ch *Channel, nodeID string, w http.ResponseWriter, r 
 			h(ch, nodeID, w, r)
 		}
 	})
+}
+
+// handleNodeHeartbeat marks the node seen and returns its current projects (HeartbeatResponse with
+// only Projects set).
+func (c *Core) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	nodeID, ok := c.sessions[bearer(r)]
+	if n := c.nodes[nodeID]; ok && n != nil {
+		n.LastSeen = time.Now()
+	}
+	c.mu.Unlock()
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	writeJSON(w, HeartbeatResponse{Projects: c.nodeProjects(nodeID)})
 }
 
 // RunLiveness marks nodes offline when their heartbeats lapse (and online again when they

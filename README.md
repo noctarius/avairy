@@ -548,7 +548,8 @@ plus a join for `tui connect`. (Both take `--advertise-port` to override the def
 | `--id <name>`                         | —                | Node id — also the agent's bus identity.                                              |
 | `--os <name>`                         | host OS          | OS capability this node advertises.                                                   |
 | `--workspace <dir>`                   | —                | Local dir synced to/from the canonical workspace; with `--project`, the node's workspace root (project `<id>` syncs into `<dir>/<id>`). |
-| `--project <id>`                      | core's primary   | Project the agent works in; repeat for several (one session each, one proxy port: `/p/<id>/mcp`). |
+| `--project <id>`                      | core's primary   | Project the agent works in; repeat for several (one session each, one proxy port: `/p/<id>/mcp`). The operator can attach/detach more at runtime (`avairy project attach`). |
+| `--allow-project <id>`                | any              | Projects the operator may attach this node to (repeatable).                          |
 | `--proxy <addr>`                      | `127.0.0.1:7800` | Local MCP proxy listen address the agent connects to.                                 |
 | `--interval <dur>`                    | `2s`             | Sync/heartbeat cadence.                                                               |
 | `--family <fam>`                      | —                | Spawn & drive the agent here (`claude`/`codex`/`copilot`/`grok`); empty = proxy-only. |
@@ -579,6 +580,7 @@ Run in the workspace root. Uses the core running there, else edits the workspace
 | `create <id> [--init \| --clone <url> \| --path <dir>]`    | Register a project: new empty repo, a clone, an external dir, or adopt `./<id>`.        |
 | `set <id> [--name …] [--description …]`                   | Edit display name / description.                                                        |
 | `archive <id>` / `unarchive <id>`                         | Make a project read-only and back (the open one can't be archived).                     |
+| `attach <id> <node>` / `detach <id> <node>`               | Add/remove a project for a node's agent (needs `--advertise`; the node joined with `--project`). |
 | `delete <id> [--purge-dir] [--yes]`                       | Delete an archived project's state; its dir is kept unless `--purge-dir` (never external). |
 
 ## Project status

@@ -62,6 +62,10 @@ type enrollment struct {
 	token    string
 	caps     map[string]string
 	projects []string
+	allow    []string // AllowProjects sent at enroll
+
+	attached      []string // the node's projects as of the last heartbeat
+	attachedKnown bool     // core reported them (a core without projects never does)
 
 	reMu sync.Mutex // serializes re-enrollment so concurrent 401s don't stampede
 }
@@ -102,6 +106,22 @@ func (n *Node) EnrollProjects(token, os string, caps map[string]string, projects
 	return n.enroll(context.Background())
 }
 
+// SetAllowProjects limits the projects the operator may attach this node to (empty → any). Call
+// before enrolling.
+func (n *Node) SetAllowProjects(ids []string) {
+	n.en.mu.Lock()
+	n.en.allow = ids
+	n.en.mu.Unlock()
+}
+
+// Attachments returns the projects core last reported this node attached to, and whether it has
+// reported any yet (shared by all of the node's project clients).
+func (n *Node) Attachments() ([]string, bool) {
+	n.en.mu.Lock()
+	defer n.en.mu.Unlock()
+	return append([]string(nil), n.en.attached...), n.en.attachedKnown
+}
+
 // ForProject returns a client for project id that shares this node's enrollment (identity, session,
 // transport) but keeps its own sync state — one per project session.
 func (n *Node) ForProject(id string) *Node {
@@ -117,7 +137,7 @@ func (n *Node) ForProject(id string) *Node {
 // directly so a 401 here doesn't recurse into re-enrollment.
 func (n *Node) enroll(ctx context.Context) error {
 	n.en.mu.Lock()
-	req := EnrollRequest{Token: n.en.token, NodeID: n.ID, OS: n.en.os, Caps: n.en.caps, Projects: n.en.projects}
+	req := EnrollRequest{Token: n.en.token, NodeID: n.ID, OS: n.en.os, Caps: n.en.caps, Projects: n.en.projects, AllowProjects: n.en.allow}
 	n.en.mu.Unlock()
 	var resp EnrollResponse
 	if _, err := n.doPost(ctx, PathEnroll, "", req, &resp); err != nil {
@@ -140,6 +160,11 @@ func (n *Node) Heartbeat() error {
 	if err := n.post(PathHeartbeat, n.sess(), HeartbeatRequest{NodeID: n.ID, Conflicts: n.ConflictPaths()}, &resp); err != nil {
 		return err
 	}
+	if resp.Projects != nil {
+		n.en.mu.Lock()
+		n.en.attached, n.en.attachedKnown = resp.Projects, true
+		n.en.mu.Unlock()
+	}
 	if resp.Directive != "" || len(resp.Unlock) > 0 || len(resp.Consults) > 0 || len(resp.Reconfigures) > 0 || resp.Compact || resp.ClearSession {
 		n.mu.Lock()
 		if resp.Directive != "" {
@@ -155,6 +180,21 @@ func (n *Node) Heartbeat() error {
 			n.clearSess = true
 		}
 		n.mu.Unlock()
+	}
+	return nil
+}
+
+// NodeHeartbeat is the node-level heartbeat: it keeps the node live at core and refreshes the
+// projects it's attached to (see Attachments), independent of any project session.
+func (n *Node) NodeHeartbeat() error {
+	var resp HeartbeatResponse
+	if err := n.post(PathNodeHeartbeat, n.sess(), struct{}{}, &resp); err != nil {
+		return err
+	}
+	if resp.Projects != nil {
+		n.en.mu.Lock()
+		n.en.attached, n.en.attachedKnown = resp.Projects, true
+		n.en.mu.Unlock()
 	}
 	return nil
 }
