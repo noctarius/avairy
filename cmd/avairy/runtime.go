@@ -101,6 +101,18 @@ func (rs *runtimes) all() []*projectRuntime {
 	return out
 }
 
+// ids lists the running projects, sorted.
+func (rs *runtimes) ids() []string {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	out := make([]string, 0, len(rs.m))
+	for id := range rs.m {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
 func (rs *runtimes) controlCore() *control.Core {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
