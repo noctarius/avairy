@@ -652,15 +652,26 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 			}
 		}
 		defer releaseSlot()
+		// urgent: one of the operator's messages waits for a slot — it gets the next free one ahead
+		// of sessions waiting with only agent chatter.
+		urgent := false
+		setUrgent := func(on bool) {
+			if lim.slots != nil && on != urgent {
+				lim.slots.setUrgent(on)
+				urgent = on
+			}
+		}
+		defer setUrgent(false)
 		wakeUp := func(wasAsleep bool) bool {
 			if sess != nil {
 				return true
 			}
 			if lim.slots != nil && !holdsSlot {
-				if !lim.slots.tryAcquire() {
+				if !lim.slots.tryAcquire(urgent) {
 					return false // at the node's --max-active cap: wait for a slot
 				}
 				holdsSlot = true
+				setUrgent(false)
 			}
 			sctx, sc := context.WithCancel(ctx)
 			s, err := spawn(sctx)
@@ -722,6 +733,9 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 		// deliver dispatches a wake-worthy message as a turn, waking the agent first; false means
 		// there's no slot (or the spawn failed) and the message must wait.
 		deliver := func(m control.InboxMessage) bool {
+			if sess == nil && m.From == bus.SenderHuman {
+				setUrgent(true) // the operator's message may take a slot ahead of others
+			}
 			if sess == nil && !wakeUp(true) {
 				return false
 			}
@@ -786,7 +800,17 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 									_ = n.PostEvents([]control.AgentEventReport{{AgentID: agentID, Type: control.EventAgentQueued, Text: "waiting for a free agent slot (node --max-active)"}})
 									fmt.Printf("agent %q queued — node at its --max-active limit\n", agentID)
 								}
-								queued = append(queued, m)
+								// The operator's messages go ahead of queued agent chatter (order kept within each).
+								at := len(queued)
+								if m.From == bus.SenderHuman {
+									at = slices.IndexFunc(queued, func(q control.InboxMessage) bool {
+										return q.From != bus.SenderHuman
+									})
+									if at < 0 {
+										at = len(queued)
+									}
+								}
+								queued = slices.Insert(queued, at, m)
 							}
 							continue
 						}
@@ -861,29 +885,48 @@ type spawnLimits struct {
 	slots *agentSlots // caps concurrently running agents (nil → no cap)
 }
 
-// agentSlots is a node-wide cap on concurrently running agents (--max-active).
+// agentSlots is a node-wide cap on concurrently running agents (--max-active). Sessions waiting with
+// an operator message are urgent: while any is, a freed slot goes only to an urgent session.
 type agentSlots struct {
-	ch chan struct{}
+	mu     sync.Mutex
+	limit  int
+	used   int
+	urgent int // sessions currently waiting with an operator message
 }
 
 func newAgentSlots(n int) *agentSlots {
 	if n <= 0 {
 		return nil
 	}
-	return &agentSlots{ch: make(chan struct{}, n)}
+	return &agentSlots{limit: n}
 }
 
-func (s *agentSlots) tryAcquire() bool {
-	select {
-	case s.ch <- struct{}{}:
-		return true
-	default:
+// tryAcquire takes a slot if one is free — and, while urgent sessions wait, only for an urgent one.
+func (s *agentSlots) tryAcquire(urgent bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.used >= s.limit || (!urgent && s.urgent > 0) {
 		return false
 	}
+	s.used++
+	return true
 }
 
 func (s *agentSlots) release() {
-	<-s.ch
+	s.mu.Lock()
+	s.used--
+	s.mu.Unlock()
+}
+
+// setUrgent registers (on) or withdraws a session waiting with an operator message.
+func (s *agentSlots) setUrgent(on bool) {
+	s.mu.Lock()
+	if on {
+		s.urgent++
+	} else {
+		s.urgent--
+	}
+	s.mu.Unlock()
 }
 
 func buildAdapter(family, gateURL string, dec gating.Decider) (agent.Adapter, error) {
