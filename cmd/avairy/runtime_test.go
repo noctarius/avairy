@@ -8,8 +8,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"avairy/internal/control"
+	"avairy/internal/journal"
 	"avairy/internal/operator"
 	"avairy/internal/project"
 )
@@ -80,4 +84,65 @@ func TestRuntimesFollowTheRegistry(t *testing.T) {
 	if _, err := svc.ArchiveProject("api"); err == nil {
 		t.Fatal("archiving the primary project succeeded")
 	}
+}
+
+// A gated action in one project shows up in every project's console (tagged with its project), and
+// ruling on it from another project's console reaches the waiting agent.
+func TestApprovalsAreVisibleFleetWide(t *testing.T) {
+	root := t.TempDir()
+	store, err := project.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, id := range []string{"api", "web"} {
+		if err := os.Mkdir(filepath.Join(root, id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Create(ctx, project.Spec{ID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rs := newRuntimes(ctx, runtimeDeps{store: store, model: "haiku", httpLog: log.New(io.Discard, "", 0)})
+	defer rs.stopAll()
+	api, _ := store.Get("api")
+	if _, err := rs.start(api); err != nil {
+		t.Fatal(err)
+	}
+	rs.startAll()
+
+	decided := make(chan string, 1)
+	go func() {
+		decided <- rs.get("web").approvals.Ask(ctx, control.Approval{AgentID: "box", Kind: "shell", Summary: "rm -rf build"})
+	}()
+	apiSvc := rs.get("api").svc
+	var pending []control.Approval
+	for i := 0; i < 200 && len(pending) == 0; i++ {
+		pending = apiSvc.Approvals.Pending()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(pending) != 1 || !strings.HasPrefix(pending[0].ID, "web/") || pending[0].Summary != "[web] rm -rf build" {
+		t.Fatalf("api console sees %+v, want the web approval tagged [web]", pending)
+	}
+	if !journalMentions(rs.get("api").jrnl, "approval_requested") {
+		t.Fatal("approval not journaled into the api project (its console wouldn't refresh)")
+	}
+	apiSvc.ResolveApproval(pending[0].ID, control.DecisionAllow)
+	select {
+	case d := <-decided:
+		if d != control.DecisionAllow {
+			t.Fatalf("decision = %q, want allow", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("resolving from the api console didn't reach the web agent")
+	}
+}
+
+func journalMentions(j journal.Log, event string) bool {
+	for _, r := range j.Records() {
+		if m, ok := r.Data.(map[string]any); ok && m["event"] == event {
+			return true
+		}
+	}
+	return false
 }

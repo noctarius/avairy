@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -213,12 +214,16 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 	// via a node) block here until the operator allows/denies them in the TUI. Journaling the
 	// lifecycle both audits it and wakes the TUI to refresh its approvals view. The wait is
 	// bounded (just under the node hook's 300s timeout) and fails closed.
+	// Each project has its own broker (so an allow-for-session grant stays within the project), but
+	// every console sees all of them (fleetApprovals) — and the lifecycle is journaled into every
+	// running project, so a console on any project refreshes and nothing waits unseen until it
+	// times out.
 	rt.approvals = control.NewApprovals(280 * time.Second)
 	rt.approvals.OnRequest = func(a control.Approval) {
-		jrnl.Append(journal.KindSystem, a.AgentID, map[string]any{"event": "approval_requested", "id": a.ID, "kind": a.Kind, "summary": a.Summary})
+		rs.journalEverywhere(a.AgentID, map[string]any{"event": "approval_requested", "id": a.ID, "kind": a.Kind, "summary": a.Summary, "project": id})
 	}
 	rt.approvals.OnResolve = func(a control.Approval, decision string) {
-		jrnl.Append(journal.KindSystem, a.AgentID, map[string]any{"event": "approval_resolved", "id": a.ID, "kind": a.Kind, "summary": a.Summary, "decision": decision})
+		rs.journalEverywhere(a.AgentID, map[string]any{"event": "approval_resolved", "id": a.ID, "kind": a.Kind, "summary": a.Summary, "decision": decision, "project": id})
 	}
 
 	// Owner-less conflicts (DESIGN.md §9, item #19): the operator's seed workspace diverging from a
@@ -237,7 +242,7 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 	svc := &operator.Services{
 		Journal: jrnl, Roster: rosterOf(mcpSrv), Tasks: bd.List,
 		Notes:     func() []board.Note { return mcpSrv.Blackboard().Read("") }, // blackboard view (#27)
-		Approvals: rt.approvals, Conflicts: rt.conflicts, Bus: b,
+		Approvals: fleetApprovals{rs: rs, own: id}, Conflicts: rt.conflicts, Bus: b,
 		Projects: d.store,
 	}
 	rt.svc = svc
@@ -483,6 +488,54 @@ func (rs *runtimes) operatorHandler() http.Handler {
 		}
 		rt.op.ServeHTTP(w, r)
 	})
+}
+
+// journalEverywhere appends a system record to every running project's journal.
+func (rs *runtimes) journalEverywhere(actor string, data map[string]any) {
+	for _, rt := range rs.all() {
+		rt.jrnl.Append(journal.KindSystem, actor, data)
+	}
+}
+
+// fleetApprovals is a console's view of the approvals of every running project: its own project's
+// first, then the others' — tagged "[project]" with ids qualified as "<project>/<id>", so resolving
+// one reaches the broker it came from.
+type fleetApprovals struct {
+	rs  *runtimes
+	own string
+}
+
+func (f fleetApprovals) Pending() []control.Approval {
+	rts := f.rs.all()
+	slices.SortFunc(rts, func(a, b *projectRuntime) int {
+		switch {
+		case a.meta.ID == f.own:
+			return -1
+		case b.meta.ID == f.own:
+			return 1
+		}
+		return strings.Compare(a.meta.ID, b.meta.ID)
+	})
+	var out []control.Approval
+	for _, rt := range rts {
+		for _, p := range rt.approvals.Pending() {
+			if rt.meta.ID != f.own {
+				p.ID = rt.meta.ID + "/" + p.ID
+				p.Summary = "[" + rt.meta.ID + "] " + p.Summary
+			}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (f fleetApprovals) Resolve(id, decision string) bool {
+	proj, local := f.own, id
+	if p, rest, ok := strings.Cut(id, "/"); ok {
+		proj, local = p, rest
+	}
+	rt := f.rs.get(proj)
+	return rt != nil && rt.approvals.Resolve(local, decision)
 }
 
 // rosterOf lists the agent ids registered on a project's bus.
