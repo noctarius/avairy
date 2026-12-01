@@ -224,3 +224,13 @@ func scanHits(rows *sql.Rows) ([]Hit, error) {
 	}
 	return out, rows.Err()
 }
+
+// Prune drops the index rows for records up to seq (their journal segments were pruned), so
+// search doesn't return hits whose full records are gone.
+func (ix *Index) Prune(seq uint64) error {
+	if _, err := ix.db.Exec(`DELETE FROM records WHERE seq <= ?`, seq); err != nil {
+		return err
+	}
+	_, err := ix.db.Exec(`DELETE FROM segments WHERE last_seq <= ?`, seq)
+	return err
+}

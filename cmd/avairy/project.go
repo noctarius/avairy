@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"avairy/internal/board"
 	"avairy/internal/bus"
@@ -32,6 +33,8 @@ type coreProject struct {
 	bus    *bus.Bus
 	board  *board.Board
 	mcpSrv *mcp.Server
+
+	snapSeq atomic.Uint64 // journal seq the last saved (or loaded) board snapshot covers
 }
 
 func (p *coreProject) snapshotPath() string {
@@ -194,6 +197,7 @@ func openCoreProject(store *project.Store, m project.Meta) (*coreProject, error)
 		fmt.Fprintf(os.Stderr, "avairy: project %s: load snapshot (replaying full journal): %v\n", m.ID, err)
 		resumeSeq = 0
 	}
+	p.snapSeq.Store(resumeSeq)
 	readFrom := resumeSeq
 	if head, _ := journal.HeadSeq(p.dir); head > journalRingCapacity && head-journalRingCapacity < readFrom {
 		readFrom = head - journalRingCapacity
