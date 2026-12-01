@@ -550,6 +550,7 @@ plus a join for `tui connect`. (Both take `--advertise-port` to override the def
 | `--workspace <dir>`                   | —                | Local dir synced to/from the canonical workspace; with `--project`, the node's workspace root (project `<id>` syncs into `<dir>/<id>`). |
 | `--project <id>`                      | core's primary   | Project the agent works in; repeat for several (one session each, one proxy port: `/p/<id>/mcp`). The operator can attach/detach more at runtime (`avairy project attach`). |
 | `--allow-project <id>`                | any              | Projects the operator may attach this node to (repeatable).                          |
+| `--max-active <n>`                    | 0 (no cap)       | Run at most n of the node's agents at once; more wakes wait for a slot. Needs `--idle-sleep`. With `--project`, sessions start asleep and spawn on their first message. |
 | `--proxy <addr>`                      | `127.0.0.1:7800` | Local MCP proxy listen address the agent connects to.                                 |
 | `--interval <dur>`                    | `2s`             | Sync/heartbeat cadence.                                                               |
 | `--family <fam>`                      | —                | Spawn & drive the agent here (`claude`/`codex`/`copilot`/`grok`); empty = proxy-only. |

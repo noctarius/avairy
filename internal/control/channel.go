@@ -243,6 +243,10 @@ func (ch *Channel) handleEvents(_ string, w http.ResponseWriter, r *http.Request
 			ch.jrnl.Append(journal.KindSystem, e.AgentID, map[string]any{"event": event})
 			continue
 		}
+		if e.Type == EventAgentQueued {
+			ch.jrnl.Append(journal.KindSystem, e.AgentID, map[string]any{"event": "agent_queued", "detail": e.Text})
+			continue
+		}
 		if e.Type == EventReconfigured {
 			ch.jrnl.Append(journal.KindSystem, e.AgentID, map[string]any{"event": "reconfigured", "detail": e.Text})
 			continue
