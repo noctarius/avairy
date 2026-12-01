@@ -71,7 +71,8 @@ func main() {
 		},
 	}
 	if err := app.Run(context.Background(), os.Args); err != nil {
-		fail("avairy", err)
+		fmt.Fprintln(os.Stderr, "avairy:", err)
+		os.Exit(1)
 	}
 }
 
@@ -98,7 +99,8 @@ func coreFlags() []cli.Flag {
 		&cli.StringFlag{Name: "send", Usage: "one-shot (dev): send this to a local 'alice', print the journal, and exit"},
 		&cli.StringFlag{Name: "advertise", Usage: "host/IP remote nodes use to reach this core; setting it serves the control + operator API + MCP bus (one port, bound 0.0.0.0). Omit for a local-only core."},
 		&cli.StringFlag{Name: "advertise-port", Value: defaultPort, Usage: "port to bind (0.0.0.0) and advertise"},
-		&cli.StringFlag{Name: "workspace", Usage: "operator project dir to seed/sync into the canonical hub"},
+		&cli.StringFlag{Name: "project", Usage: "project to open (default: the one opened last, or the only one); see `avairy project`"},
+		&cli.StringFlag{Name: "workspace", Usage: "project dir to open: the project living there, else it's registered as a new one (named after the dir)"},
 		&cli.StringFlag{Name: "tls-cert", Usage: "PEM cert file: serve the control channel over TLS"},
 		&cli.StringFlag{Name: "tls-key", Usage: "PEM private key file for --tls-cert"},
 		&cli.BoolFlag{Name: "tls-auto", Usage: "self-manage a CA under .avairy and serve control + bus over TLS (enables mTLS)"},
@@ -140,6 +142,7 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	advertise := ref(cmd.String("advertise"))
 	advertisePort := ref(cmd.String("advertise-port"))
 	workspaceDir := ref(cmd.String("workspace"))
+	projectFlag := cmd.String("project")
 	tlsCert := ref(cmd.String("tls-cert"))
 	tlsKey := ref(cmd.String("tls-key"))
 	tlsAuto := ref(cmd.Bool("tls-auto"))
@@ -160,25 +163,25 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	// project repo (even without --tls-auto, which is what also calls this via EnsureCA).
 	_ = control.EnsureStateDir(".avairy")
 
-	// Projects (PROPOSAL-MULTI-PROJECT.md): each owns its journal, board, blackboard and hub under
-	// .avairy/projects/<id>/. A legacy single-project .avairy/ migrates into the default project on
-	// first start. For now core runs only the default project; --workspace seeds it.
-	projects, err := project.Open(".avairy")
+	// Projects (PROPOSAL-MULTI-PROJECT.md): the current dir is the workspace root. Each project owns
+	// its journal, board, blackboard and hub under .avairy/projects/<id>/, and its dir is <root>/<id>
+	// (or an external path). For now core runs one project at a time; its dir is what gets seeded
+	// into the hub and synced.
+	projects, err := project.Open(".")
 	if err != nil {
 		fail("open projects", err)
 	}
-	if *workspaceDir != "" {
-		if _, err := projects.SetWorkspace(project.DefaultID, *workspaceDir); err != nil {
-			fail("set default project workspace", err)
-		}
-	} else if m, ok := projects.Get(project.DefaultID); ok {
-		*workspaceDir = m.Workspace // reuse the dir an earlier run seeded from
-	}
-	proj, err := openCoreProject(projects, project.DefaultID)
+	meta, err := selectProject(projects, projectFlag, *workspaceDir)
 	if err != nil {
-		fail("open default project", err)
+		fail("select project", err)
+	}
+	proj, err := openCoreProject(projects, meta)
+	if err != nil {
+		fail("open project", err)
 	}
 	defer proj.Close()
+	_ = projects.SetCurrent(meta.ID)
+	*workspaceDir = proj.workDir
 	jrnl, b, bd, mcpSrv := proj.jrnl, proj.bus, proj.board, proj.mcpSrv
 	stateDir := proj.dir
 	// fresh_look: any agent can request a clean-context second opinion (DESIGN.md §8).
@@ -225,6 +228,9 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 		Approvals: approvals, Conflicts: conflictBroker, Bus: b,
 		Projects: projects,
 	}
+	svc.ProjectOpen = func(id string) bool {
+		return id == proj.meta.ID
+	}
 	// Reconfigure a core-local agent directly; serveControlAPI overrides this to also route to nodes.
 	svc.ReconfigureAgent = func(agentID, rcModel, rcEffort string) {
 		if sup := localAgents.get(agentID); sup != nil {
@@ -268,8 +274,15 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	if err != nil {
 		fail("listen local bus", err)
 	}
-	go (&http.Server{Handler: mcpSrv.HTTPHandler(), ErrorLog: httpLog}).Serve(lnLocal)
+	// The loopback listener also serves the operator API, so CLIs on this machine (`avairy project`)
+	// reach a core that doesn't --advertise. Its operator-join is overwritten by serveControlAPI's
+	// advertised one when the control API is up.
+	localMux := http.NewServeMux()
+	localMux.Handle(mcp.EndpointPath, mcpSrv.HTTPHandler())
+	localMux.Handle("/operator/", operator.NewServer(svc, opToken, false).Handler())
+	go (&http.Server{Handler: localMux, ErrorLog: httpLog}).Serve(lnLocal)
 	_, localPort, _ := net.SplitHostPort(lnLocal.Addr().String())
+	_ = os.WriteFile(localOperatorJoin, []byte(control.EncodeJoin(control.JoinBundle{Core: "http://127.0.0.1:" + localPort, Token: opToken})), 0o600)
 	busURL := "http://127.0.0.1:" + localPort + mcp.EndpointPath
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1470,7 +1483,7 @@ func summarize(data any) string {
 }
 
 func fail(what string, err error) {
-	fmt.Fprintln(os.Stderr, "avairy:", what, ":", err)
+	fmt.Fprintf(os.Stderr, "avairy: %s: %v\n", what, err)
 	os.Exit(1)
 }
 
