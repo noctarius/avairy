@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,18 +30,27 @@ func (s *Store) Export(ctx context.Context, id string, w io.Writer) error {
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
 
-	entries, err := os.ReadDir(s.StateDir(id))
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || strings.HasPrefix(name, "index.db") || strings.HasSuffix(name, ".tmp") {
-			continue
-		}
-		if err := addFile(tw, filepath.Join(s.StateDir(id), name), name); err != nil {
+	state := s.StateDir(id)
+	err := filepath.WalkDir(state, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
 			return err
 		}
+		name := d.Name()
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasPrefix(name, "index.db") || strings.HasSuffix(name, ".tmp") ||
+			strings.HasSuffix(name, ".migrated") || strings.HasPrefix(name, ".") {
+			return nil
+		}
+		rel, err := filepath.Rel(state, p)
+		if err != nil {
+			return err
+		}
+		return addFile(tw, p, filepath.ToSlash(rel))
+	})
+	if err != nil {
+		return err
 	}
 
 	tmp, err := os.MkdirTemp("", "avairy-export-")
