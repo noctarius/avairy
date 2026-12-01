@@ -367,10 +367,11 @@ func (rs *runtimes) wireControl(rt *projectRuntime) {
 	ctx, id, jrnl, b, mcpSrv := rt.ctx, rt.meta.ID, rt.jrnl, rt.bus, rt.mcpSrv
 
 	// Restore the canonical hub from disk so a core restart doesn't lose state (DESIGN.md §9);
-	// persist it periodically and on stop.
-	hub, err := workspace.LoadHub(rt.hubPath())
+	// persist it periodically and on stop. Contents live in a content-addressed blob store; only
+	// the index is held in memory and rewritten (an older hub.json snapshot is imported once).
+	hub, err := workspace.OpenHub(rt.hubDir(), rt.hubPath())
 	if err != nil {
-		d.httpLog.Printf("avairy: project %s: load hub (starting empty): %v", id, err)
+		d.httpLog.Printf("avairy: project %s: open hub (starting empty, in memory): %v", id, err)
 		hub = workspace.NewHub()
 	}
 	rt.cleanups = append(rt.cleanups, func() {

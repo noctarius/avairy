@@ -38,8 +38,14 @@ func (p *coreProject) snapshotPath() string {
 	return filepath.Join(p.dir, "snapshot.json")
 }
 
+// hubPath is the pre-blob-store single-file hub snapshot, imported into hubDir on first open.
 func (p *coreProject) hubPath() string {
 	return filepath.Join(p.dir, "hub.json")
+}
+
+// hubDir holds the blob-backed hub: its index and the content-addressed blobs.
+func (p *coreProject) hubDir() string {
+	return filepath.Join(p.dir, "hub")
 }
 
 func (p *coreProject) indexPath() string {
