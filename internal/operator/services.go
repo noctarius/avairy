@@ -27,7 +27,7 @@ type Services struct {
 	Roster       func() []string
 	Tasks        func() []board.Task
 	Notes        func() []board.Note // blackboard read view (#27); nil → empty
-	Approvals    *control.Approvals
+	Approvals    ApprovalBroker
 	Conflicts    *control.Conflicts
 	Bus          *bus.Bus
 	Commit       func(string) (string, error) // nil when core has no git repo
@@ -64,6 +64,14 @@ type Services struct {
 	// project_* name) — core uses it to start a created/unarchived project and stop an
 	// archived/deleted one.
 	ProjectChanged func(event string, m project.Meta)
+}
+
+// ApprovalBroker is what the operator surface needs from the gating approvals broker: the pending
+// requests and a way to rule on one. *control.Approvals implements it; core gives each console a
+// fleet-wide view over every running project's broker.
+type ApprovalBroker interface {
+	Pending() []control.Approval
+	Resolve(id, decision string) bool
 }
 
 // Inject publishes a human message: target "" broadcasts, else it's an agent id. A leading "@<id> "
