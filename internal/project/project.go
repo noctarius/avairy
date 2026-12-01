@@ -2,12 +2,19 @@
 // PROPOSAL-MULTI-PROJECT.md). A project owns its own canonical workspace, git repo, task board,
 // blackboard and journal; agents are shared across projects and run one session per project.
 //
-// The registry persists each project's metadata as <stateDir>/projects/<id>/project.json, next to
-// that project's own state (journal segments, snapshot, hub, index). Core-global state — the CA,
-// join bundles, server log — stays directly under <stateDir>.
+// Projects live in a workspace, laid out much like git worktrees:
+//
+//	<root>/                    the workspace root: run core here
+//	  .avairy/                 core-global state (CA, join bundles, server log)
+//	    projects/<id>/         per-project state: project.json, journal, snapshot, hub, index
+//	  <id>/                    a project's dir (its working tree, usually a git repo)
+//
+// A project's dir is <root>/<id> unless it was registered with an external path. Project dirs never
+// overlap each other or the state dir.
 package project
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,19 +22,24 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+
+	"avairy/internal/git"
 )
 
-// DefaultID is the project every core has: an existing single-project state dir migrates into it,
-// and commands that don't name a project act on it.
-const DefaultID = "default"
+// StateDirName is the workspace-root subdirectory holding avairy's state.
+const StateDirName = ".avairy"
 
-// dirName is the subdirectory of the state dir holding one directory per project.
-const dirName = "projects"
+// projectsDirName is the state-dir subdirectory holding one directory per project.
+const projectsDirName = "projects"
 
 // metaFile is the per-project metadata file name.
 const metaFile = "project.json"
+
+// currentFile records the project core opened last, so a bare restart reopens it.
+const currentFile = "current-project"
 
 var (
 	// ErrNotFound is returned when the named project doesn't exist.
@@ -40,27 +52,42 @@ var (
 	ErrArchived = errors.New("project is archived")
 	// ErrNotArchived is returned when deleting a project that hasn't been archived first.
 	ErrNotArchived = errors.New("project must be archived before it can be deleted")
-	// ErrDefault is returned when trying to archive or delete the default project.
-	ErrDefault = errors.New("the default project cannot be archived or deleted")
+	// ErrOverlap is returned when a project's dir would overlap another project's dir or the state dir.
+	ErrOverlap = errors.New("project dirs must not overlap")
+	// ErrNoDir is returned when adopting a project dir that doesn't exist.
+	ErrNoDir = errors.New("project dir does not exist")
 )
 
 var idPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
-// ValidID reports whether id is a usable project id. Ids are immutable: they appear in state-dir
-// paths, journal records, MCP URLs and node directories.
+// ValidID reports whether id is a usable project id. Ids are immutable: they name the project's
+// dir, and appear in journal records, MCP URLs and node directories.
 func ValidID(id string) bool {
 	return idPattern.MatchString(id)
 }
 
-// Meta is a project's persisted metadata. ID and Workspace are fixed at creation; the rest is
-// editable.
+var slugRun = regexp.MustCompile(`[^a-z0-9]+`)
+
+// SlugID turns a name (e.g. a directory's base name) into a valid project id, or "project" if
+// nothing usable is left.
+func SlugID(name string) string {
+	id := strings.Trim(slugRun.ReplaceAllString(strings.ToLower(name), "-"), "-")
+	if len(id) > 63 {
+		id = strings.TrimRight(id[:63], "-")
+	}
+	if !ValidID(id) {
+		return "project"
+	}
+	return id
+}
+
+// Meta is a project's persisted metadata. ID and Path are fixed at creation; the rest is editable.
 type Meta struct {
 	ID          string `json:"id"`
 	Name        string `json:"name,omitempty"`        // human-readable display name
 	Description string `json:"description,omitempty"` // brief handed to the project's sessions
-	// Workspace is the operator's project dir: seeded into the canonical hub, synced both ways, and
-	// (when it's a git repo) the canonical repo. Empty = no seed dir.
-	Workspace  string     `json:"workspace,omitempty"`
+	// Path is an external project dir (absolute). Empty means the project lives in <root>/<id>.
+	Path       string     `json:"path,omitempty"`
 	Created    time.Time  `json:"created"`
 	Archived   bool       `json:"archived,omitempty"`
 	ArchivedAt *time.Time `json:"archived_at,omitempty"`
@@ -74,43 +101,70 @@ func (m Meta) DisplayName() string {
 	return m.ID
 }
 
-// Store is the on-disk project registry. It is safe for concurrent use.
-type Store struct {
-	root string // <stateDir>/projects
-
-	mu   sync.Mutex
-	meta map[string]Meta
-	now  func() time.Time
+// Spec describes a project to create. At most one of Init, Clone and Path may be set; with none,
+// the existing dir <root>/<id> is adopted.
+type Spec struct {
+	ID          string `json:"id"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+	Init        bool   `json:"init,omitempty"`  // create <root>/<id> as an empty git repo
+	Clone       string `json:"clone,omitempty"` // git clone this URL into <root>/<id>
+	Path        string `json:"path,omitempty"`  // adopt this existing absolute dir outside the workspace
 }
 
-// Open loads the registry under stateDir, migrating a legacy single-project layout into the default
-// project and making sure the default project exists.
-func Open(stateDir string) (*Store, error) {
-	s := &Store{root: filepath.Join(stateDir, dirName), meta: map[string]Meta{}, now: time.Now}
-	if err := os.MkdirAll(s.root, 0o700); err != nil {
+// Store is the on-disk project registry of one workspace. It is safe for concurrent use.
+type Store struct {
+	root  string // absolute workspace root
+	state string // <root>/.avairy/projects
+
+	mu      sync.Mutex
+	meta    map[string]Meta
+	pending map[string]string // id -> dir of projects being created (clone in progress)
+	now     func() time.Time
+}
+
+// Open loads the registry of the workspace rooted at root.
+func Open(root string) (*Store, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
 		return nil, err
 	}
-	if err := migrateLegacy(stateDir, s.Dir(DefaultID)); err != nil {
-		return nil, fmt.Errorf("migrate legacy state into project %q: %w", DefaultID, err)
+	s := &Store{
+		root:    abs,
+		state:   filepath.Join(abs, StateDirName, projectsDirName),
+		meta:    map[string]Meta{},
+		pending: map[string]string{},
+		now:     time.Now,
+	}
+	if err := os.MkdirAll(s.state, 0o700); err != nil {
+		return nil, err
 	}
 	if err := s.load(); err != nil {
 		return nil, err
 	}
-	if _, ok := s.meta[DefaultID]; !ok {
-		if _, err := s.Create(Meta{ID: DefaultID}); err != nil {
-			return nil, err
-		}
-	}
 	return s, nil
 }
 
-// Dir is the directory holding project id's state (journal, snapshot, hub, index, project.json).
-func (s *Store) Dir(id string) string {
-	return filepath.Join(s.root, id)
+// Root is the absolute workspace root.
+func (s *Store) Root() string {
+	return s.root
+}
+
+// StateDir is the directory holding project id's state (journal, snapshot, hub, index, project.json).
+func (s *Store) StateDir(id string) string {
+	return filepath.Join(s.state, id)
+}
+
+// WorkDir is project m's dir: its external Path, else <root>/<id>.
+func (s *Store) WorkDir(m Meta) string {
+	if m.Path != "" {
+		return m.Path
+	}
+	return filepath.Join(s.root, m.ID)
 }
 
 func (s *Store) load() error {
-	entries, err := os.ReadDir(s.root)
+	entries, err := os.ReadDir(s.state)
 	if err != nil {
 		return err
 	}
@@ -118,7 +172,7 @@ func (s *Store) load() error {
 		if !e.IsDir() || !ValidID(e.Name()) {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(s.root, e.Name(), metaFile))
+		raw, err := os.ReadFile(filepath.Join(s.state, e.Name(), metaFile))
 		if errors.Is(err, os.ErrNotExist) {
 			continue // a dir without metadata isn't a project (e.g. a half-finished delete)
 		}
@@ -135,7 +189,7 @@ func (s *Store) load() error {
 	return nil
 }
 
-// List returns all projects (active and archived), sorted by id with the default project first.
+// List returns all projects (active and archived), sorted by id.
 func (s *Store) List() []Meta {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -144,9 +198,6 @@ func (s *Store) List() []Meta {
 		out = append(out, m)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if (out[i].ID == DefaultID) != (out[j].ID == DefaultID) {
-			return out[i].ID == DefaultID
-		}
 		return out[i].ID < out[j].ID
 	})
 	return out
@@ -160,19 +211,115 @@ func (s *Store) Get(id string) (Meta, bool) {
 	return m, ok
 }
 
-// Create registers a new project. Created is stamped; Archived is ignored.
-func (s *Store) Create(m Meta) (Meta, error) {
-	if !ValidID(m.ID) {
+// Create registers a new project per spec: it git-inits or clones <root>/<id>, adopts an existing
+// <root>/<id>, or adopts an external dir (spec.Path). A clone runs without holding the registry
+// lock; the id and dir stay reserved meanwhile.
+func (s *Store) Create(ctx context.Context, spec Spec) (Meta, error) {
+	if !ValidID(spec.ID) {
 		return Meta{}, ErrInvalidID
 	}
+	modes := 0
+	for _, set := range []bool{spec.Init, spec.Clone != "", spec.Path != ""} {
+		if set {
+			modes++
+		}
+	}
+	if modes > 1 {
+		return Meta{}, errors.New("choose at most one of init, clone and path")
+	}
+	m := Meta{ID: spec.ID, Name: spec.Name, Description: spec.Description}
+	if spec.Path != "" {
+		if !filepath.IsAbs(spec.Path) {
+			return Meta{}, fmt.Errorf("path %q must be absolute (a dir on the core machine)", spec.Path)
+		}
+		m.Path = filepath.Clean(spec.Path)
+		if m.Path == filepath.Join(s.root, spec.ID) {
+			m.Path = "" // that's just the project's own subfolder
+		}
+	}
+	dir := s.WorkDir(m)
+
+	if err := s.reserve(m.ID, dir); err != nil {
+		return Meta{}, err
+	}
+	defer s.release(m.ID)
+
+	switch {
+	case spec.Init:
+		if !emptyOrMissing(dir) {
+			return Meta{}, fmt.Errorf("cannot init %s: directory exists and is not empty", dir)
+		}
+		if err := git.Init(ctx, dir); err != nil {
+			return Meta{}, err
+		}
+	case spec.Clone != "":
+		if _, err := os.Stat(dir); err == nil {
+			return Meta{}, fmt.Errorf("cannot clone into %s: it already exists", dir)
+		}
+		if err := git.Clone(ctx, spec.Clone, dir); err != nil {
+			return Meta{}, err
+		}
+	default:
+		fi, err := os.Stat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return Meta{}, fmt.Errorf("%w: %s (create it with init or clone, or pass an external path)", ErrNoDir, dir)
+		}
+		if err != nil {
+			return Meta{}, err
+		}
+		if !fi.IsDir() {
+			return Meta{}, fmt.Errorf("%s is not a directory", dir)
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.meta[m.ID]; ok {
-		return Meta{}, fmt.Errorf("%w: %s", ErrExists, m.ID)
+	return s.register(m)
+}
+
+// reserve claims id and dir for a project being created: the id must be free and the dir must not
+// overlap the state dir or any other project's dir (including ones still being created).
+func (s *Store) reserve(id, dir string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.meta[id]; ok {
+		return fmt.Errorf("%w: %s", ErrExists, id)
 	}
+	if _, ok := s.pending[id]; ok {
+		return fmt.Errorf("%w: %s (being created)", ErrExists, id)
+	}
+	// The root itself may be a project dir — a single-project workspace, as when core runs inside the
+	// repo it serves (project syncs always ignore .avairy). Any other dir containing the state dir
+	// can't.
+	stateRoot := filepath.Join(s.root, StateDirName)
+	if dir != s.root && overlaps(dir, stateRoot) {
+		return fmt.Errorf("%w: %s overlaps avairy's state dir %s", ErrOverlap, dir, stateRoot)
+	}
+	for _, other := range s.meta {
+		if od := s.WorkDir(other); overlaps(dir, od) {
+			return fmt.Errorf("%w: %s overlaps project %s (%s)", ErrOverlap, dir, other.ID, od)
+		}
+	}
+	for oid, od := range s.pending {
+		if overlaps(dir, od) {
+			return fmt.Errorf("%w: %s overlaps project %s being created", ErrOverlap, dir, oid)
+		}
+	}
+	s.pending[id] = dir
+	return nil
+}
+
+func (s *Store) release(id string) {
+	s.mu.Lock()
+	delete(s.pending, id)
+	s.mu.Unlock()
+}
+
+// register persists a new project's metadata. Callers hold s.mu.
+func (s *Store) register(m Meta) (Meta, error) {
 	m.Created = s.now().UTC()
 	m.Archived, m.ArchivedAt = false, nil
-	if err := os.MkdirAll(s.Dir(m.ID), 0o700); err != nil {
+	if err := os.MkdirAll(s.StateDir(m.ID), 0o700); err != nil {
 		return Meta{}, err
 	}
 	if err := s.save(m); err != nil {
@@ -204,20 +351,8 @@ func (s *Store) Update(id string, p Patch) (Meta, error) {
 	})
 }
 
-// SetWorkspace sets the seed dir of an existing project. Only meant for the default project, whose
-// workspace comes from the legacy --workspace flag; other projects fix it at creation.
-func (s *Store) SetWorkspace(id, dir string) (Meta, error) {
-	return s.mutate(id, func(m *Meta) error {
-		m.Workspace = dir
-		return nil
-	})
-}
-
 // Archive makes project id read-only. Its state stays on disk and viewable; Unarchive reverses it.
 func (s *Store) Archive(id string) (Meta, error) {
-	if id == DefaultID {
-		return Meta{}, ErrDefault
-	}
 	return s.mutate(id, func(m *Meta) error {
 		if m.Archived {
 			return nil
@@ -236,11 +371,9 @@ func (s *Store) Unarchive(id string) (Meta, error) {
 	})
 }
 
-// Delete permanently removes an archived project and all of its state.
-func (s *Store) Delete(id string) error {
-	if id == DefaultID {
-		return ErrDefault
-	}
+// Delete permanently removes an archived project's state. The project dir is the operator's code
+// (possibly with unpushed commits), so it's kept unless purgeDir; an external dir is never deleted.
+func (s *Store) Delete(id string, purgeDir bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.meta[id]
@@ -250,13 +383,36 @@ func (s *Store) Delete(id string) error {
 	if !m.Archived {
 		return ErrNotArchived
 	}
+	if purgeDir && m.Path != "" {
+		return fmt.Errorf("refusing to delete external project dir %s; remove it yourself", m.Path)
+	}
 	// Drop the metadata first: if removing the rest fails midway, the leftover dir is no longer a
 	// project (load skips dirs without project.json) instead of a half-deleted one.
-	if err := os.Remove(filepath.Join(s.Dir(id), metaFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(filepath.Join(s.StateDir(id), metaFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	delete(s.meta, id)
-	return os.RemoveAll(s.Dir(id))
+	if err := os.RemoveAll(s.StateDir(id)); err != nil {
+		return err
+	}
+	if purgeDir {
+		return os.RemoveAll(s.WorkDir(m))
+	}
+	return nil
+}
+
+// Current returns the project core opened last ("" if none recorded).
+func (s *Store) Current() string {
+	raw, err := os.ReadFile(filepath.Join(s.root, StateDirName, currentFile))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// SetCurrent records id as the project core opened last.
+func (s *Store) SetCurrent(id string) error {
+	return os.WriteFile(filepath.Join(s.root, StateDirName, currentFile), []byte(id+"\n"), 0o600)
 }
 
 func (s *Store) mutate(id string, fn func(*Meta) error) (Meta, error) {
@@ -282,10 +438,32 @@ func (s *Store) save(m Meta) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(s.Dir(m.ID), metaFile)
+	path := filepath.Join(s.StateDir(m.ID), metaFile)
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// overlaps reports whether a and b are the same dir or one contains the other.
+func overlaps(a, b string) bool {
+	return within(a, b) || within(b, a)
+}
+
+// within reports whether path is dir or inside it.
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func emptyOrMissing(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	return err == nil && len(entries) == 0
 }

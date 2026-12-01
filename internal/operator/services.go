@@ -55,6 +55,9 @@ type Services struct {
 	// Projects is the project registry behind the lifecycle API (create/edit/archive/delete). nil
 	// disables project management.
 	Projects ProjectStore
+	// ProjectOpen reports whether core is running project id; such a project can't be archived or
+	// deleted. nil → none is.
+	ProjectOpen func(id string) bool
 }
 
 // Inject publishes a human message: target "" broadcasts, else it's an agent id. A leading "@<id> "

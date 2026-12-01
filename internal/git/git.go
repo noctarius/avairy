@@ -198,3 +198,22 @@ func safeArg(name, v string) error {
 	}
 	return nil
 }
+
+// Init creates an empty git repository in dir (created if missing).
+func Init(ctx context.Context, dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	_, err := runGit(ctx, dir, "init", "--quiet")
+	return err
+}
+
+// Clone clones url into dir, which must not exist yet. Authentication is whatever git on this
+// machine is configured with — avairy never handles credentials.
+func Clone(ctx context.Context, url, dir string) error {
+	if err := safeArg("url", url); err != nil {
+		return err
+	}
+	_, err := runGit(ctx, "", "clone", "--quiet", "--", url, dir)
+	return err
+}

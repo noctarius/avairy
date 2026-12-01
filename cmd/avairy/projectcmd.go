@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,12 +13,24 @@ import (
 
 	"github.com/urfave/cli/v3"
 
+	"avairy/internal/control"
 	"avairy/internal/operator"
 	"avairy/internal/project"
 )
 
 // localOperatorJoin is the operator-join core writes for consoles/CLIs on its own machine.
-var localOperatorJoin = filepath.Join(".avairy", "operator-join")
+var localOperatorJoin = filepath.Join(project.StateDirName, "operator-join")
+
+// projectAPI is the project lifecycle, served either by a running core (*operator.Client) or, when
+// none runs in this workspace, directly on its registry (*operator.Services).
+type projectAPI interface {
+	ListProjects() ([]project.Meta, error)
+	CreateProject(ctx context.Context, spec project.Spec) (project.Meta, error)
+	UpdateProject(id string, p project.Patch) (project.Meta, error)
+	ArchiveProject(id string) (project.Meta, error)
+	UnarchiveProject(id string) (project.Meta, error)
+	DeleteProject(id string, purgeDir bool) error
+}
 
 // projectCommand manages the projects a running core hosts (PROPOSAL-MULTI-PROJECT.md §9) through
 // the operator API, so it works against a local or a remote core alike.
@@ -24,8 +38,9 @@ func projectCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "project",
 		Usage: "create, edit, archive or delete the projects a core runs",
-		Description: "Talks to a running core's operator API. Without --core/--join/--join-file it uses\n" +
-			".avairy/operator-join from the current directory (i.e. a core started here).",
+		Description: "Run it in the workspace root (the dir holding .avairy and the project dirs). It talks to\n" +
+			"the core running there; if none runs, it edits the workspace directly. Pass --core/--join/\n" +
+			"--join-file to manage a remote core instead.",
 		Commands: []*cli.Command{
 			{
 				Name: "list", Aliases: []string{"ls"}, Usage: "list projects",
@@ -35,11 +50,13 @@ func projectCommand() *cli.Command {
 				},
 			},
 			{
-				Name: "create", Usage: "register a new project", ArgsUsage: "<id>",
+				Name: "create", Usage: "register a project: --init, --clone, --path, or adopt an existing <root>/<id>", ArgsUsage: "<id>",
 				Flags: append(operatorConnFlags(),
 					&cli.StringFlag{Name: "name", Usage: "display name (editable later)"},
 					&cli.StringFlag{Name: "description", Usage: "brief handed to the project's agent sessions"},
-					&cli.StringFlag{Name: "from", Usage: "the project's dir ON THE CORE MACHINE: seeded into the hub, synced both ways, and the canonical repo if it's a git repo (fixed at creation; relative paths resolve against this shell's dir)"},
+					&cli.BoolFlag{Name: "init", Usage: "create <root>/<id> as an empty git repo"},
+					&cli.StringFlag{Name: "clone", Usage: "git clone this URL into <root>/<id> (with core's own git credentials)"},
+					&cli.StringFlag{Name: "path", Usage: "use this existing dir outside the workspace (on the core machine; relative paths resolve against this shell's dir)"},
 				),
 				Action: func(_ context.Context, cmd *cli.Command) error {
 					return withProjectClient(cmd, createProject)
@@ -70,8 +87,9 @@ func projectCommand() *cli.Command {
 				},
 			},
 			{
-				Name: "delete", Usage: "permanently delete an archived project's state on core", ArgsUsage: "<id>",
+				Name: "delete", Usage: "permanently delete an archived project's state (its dir is kept)", ArgsUsage: "<id>",
 				Flags: append(operatorConnFlags(),
+					&cli.BoolFlag{Name: "purge-dir", Usage: "also delete the project dir <root>/<id> (never an external --path dir)"},
 					&cli.BoolFlag{Name: "yes", Usage: "skip the confirmation prompt"},
 				),
 				Action: func(_ context.Context, cmd *cli.Command) error {
@@ -82,11 +100,14 @@ func projectCommand() *cli.Command {
 	}
 }
 
-// withProjectClient connects to core's operator API and runs fn.
-func withProjectClient(cmd *cli.Command, fn func(*cli.Command, *operator.Client) error) error {
-	if cmd.String("core") == "" && cmd.String("join") == "" && cmd.String("join-file") == "" {
+// withProjectClient runs fn against the right project API: the remote core named by the connection
+// flags; else the core running in this workspace (via its local operator-join); else — no core
+// reachable — the workspace's registry directly.
+func withProjectClient(cmd *cli.Command, fn func(*cli.Command, projectAPI) error) error {
+	explicit := cmd.String("core") != "" || cmd.String("join") != "" || cmd.String("join-file") != ""
+	if !explicit {
 		if _, err := os.Stat(localOperatorJoin); err != nil {
-			return fmt.Errorf("no core given: pass --core/--join/--join-file, or run from the dir of a core started with --advertise (%s)", localOperatorJoin)
+			return withLocalProjects(cmd, fn)
 		}
 		if err := cmd.Set("join-file", localOperatorJoin); err != nil {
 			return err
@@ -96,7 +117,32 @@ func withProjectClient(cmd *cli.Command, fn func(*cli.Command, *operator.Client)
 	if err != nil {
 		return err
 	}
-	return fn(cmd, operator.NewAPIClient(core, token, httpClient))
+	client := operator.NewAPIClient(core, token, httpClient)
+	if !explicit {
+		// The local join may be stale (core stopped): probe once and fall back to the registry.
+		if _, err := client.ListProjects(); isDialError(err) {
+			return withLocalProjects(cmd, fn)
+		}
+	}
+	return fn(cmd, client)
+}
+
+// withLocalProjects runs fn directly on the registry of the workspace rooted at the current dir.
+func withLocalProjects(cmd *cli.Command, fn func(*cli.Command, projectAPI) error) error {
+	if err := control.EnsureStateDir(project.StateDirName); err != nil {
+		return err
+	}
+	store, err := project.Open(".")
+	if err != nil {
+		return err
+	}
+	return fn(cmd, &operator.Services{Projects: store})
+}
+
+// isDialError reports whether err means nothing is listening (as opposed to an API error).
+func isDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
 
 // projectID returns the single <id> argument.
@@ -107,28 +153,28 @@ func projectID(cmd *cli.Command) (string, error) {
 	return cmd.Args().First(), nil
 }
 
-func listProjects(_ *cli.Command, c *operator.Client) error {
+func listProjects(_ *cli.Command, c projectAPI) error {
 	list, err := c.ListProjects()
 	if err != nil {
 		return err
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tWORKSPACE\tCREATED")
+	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tDIR\tCREATED")
 	for _, m := range list {
 		state := "active"
 		if m.Archived {
 			state = "archived"
 		}
-		ws := m.Workspace
+		ws := m.Path
 		if ws == "" {
-			ws = "-"
+			ws = "./" + m.ID
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", m.ID, m.DisplayName(), state, ws, m.Created.Local().Format("2006-01-02 15:04"))
 	}
 	return tw.Flush()
 }
 
-func createProject(cmd *cli.Command, c *operator.Client) error {
+func createProject(cmd *cli.Command, c projectAPI) error {
 	id, err := projectID(cmd)
 	if err != nil {
 		return err
@@ -136,13 +182,16 @@ func createProject(cmd *cli.Command, c *operator.Client) error {
 	if !project.ValidID(id) {
 		return project.ErrInvalidID
 	}
-	from := cmd.String("from")
-	if from != "" && !filepath.IsAbs(from) {
-		if from, err = filepath.Abs(from); err != nil {
+	path := cmd.String("path")
+	if path != "" && !filepath.IsAbs(path) {
+		if path, err = filepath.Abs(path); err != nil {
 			return err
 		}
 	}
-	m, err := c.CreateProject(id, cmd.String("name"), cmd.String("description"), from)
+	m, err := c.CreateProject(context.Background(), project.Spec{
+		ID: id, Name: cmd.String("name"), Description: cmd.String("description"),
+		Init: cmd.Bool("init"), Clone: cmd.String("clone"), Path: path,
+	})
 	if err != nil {
 		return err
 	}
@@ -150,7 +199,7 @@ func createProject(cmd *cli.Command, c *operator.Client) error {
 	return nil
 }
 
-func setProject(cmd *cli.Command, c *operator.Client) error {
+func setProject(cmd *cli.Command, c projectAPI) error {
 	id, err := projectID(cmd)
 	if err != nil {
 		return err
@@ -172,7 +221,7 @@ func setProject(cmd *cli.Command, c *operator.Client) error {
 	return nil
 }
 
-func archiveProject(cmd *cli.Command, c *operator.Client) error {
+func archiveProject(cmd *cli.Command, c projectAPI) error {
 	id, err := projectID(cmd)
 	if err != nil {
 		return err
@@ -184,7 +233,7 @@ func archiveProject(cmd *cli.Command, c *operator.Client) error {
 	return nil
 }
 
-func unarchiveProject(cmd *cli.Command, c *operator.Client) error {
+func unarchiveProject(cmd *cli.Command, c projectAPI) error {
 	id, err := projectID(cmd)
 	if err != nil {
 		return err
@@ -196,19 +245,24 @@ func unarchiveProject(cmd *cli.Command, c *operator.Client) error {
 	return nil
 }
 
-func deleteProject(cmd *cli.Command, c *operator.Client) error {
+func deleteProject(cmd *cli.Command, c projectAPI) error {
 	id, err := projectID(cmd)
 	if err != nil {
 		return err
 	}
+	purge := cmd.Bool("purge-dir")
 	if !cmd.Bool("yes") {
-		fmt.Printf("This permanently deletes project %s's state on core (journal, board, notes, hub).\nType the project id to confirm: ", id)
+		what := "its dir is kept"
+		if purge {
+			what = "AND its project dir, including uncommitted or unpushed work"
+		}
+		fmt.Printf("This permanently deletes project %s's state (journal, board, notes, hub) — %s.\nType the project id to confirm: ", id, what)
 		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 		if strings.TrimSpace(line) != id {
 			return fmt.Errorf("confirmation did not match; nothing deleted")
 		}
 	}
-	if err := c.DeleteProject(id); err != nil {
+	if err := c.DeleteProject(id, purge); err != nil {
 		return err
 	}
 	fmt.Printf("deleted project %s\n", id)

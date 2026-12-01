@@ -1,7 +1,7 @@
 package project
 
 import (
-	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -19,34 +19,66 @@ var legacyPatterns = []string{
 	"index.db-*",
 }
 
-// migrateLegacy moves a legacy single-project layout (state files directly in stateDir) into
-// defaultDir. It runs only while the default project has no metadata yet, so it's a one-time move;
-// Open then creates the default project's metadata. Renames stay within one filesystem, so each move
-// is atomic, and a crash midway leaves the remaining files to be moved on the next start.
-func migrateLegacy(stateDir, defaultDir string) error {
-	if _, err := os.Stat(filepath.Join(defaultDir, metaFile)); err == nil {
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
+// legacyFiles lists the legacy single-project state files directly in <root>/.avairy.
+func legacyFiles(root string) ([]string, error) {
 	var files []string
 	for _, pat := range legacyPatterns {
-		matches, err := filepath.Glob(filepath.Join(stateDir, pat))
+		matches, err := filepath.Glob(filepath.Join(root, StateDirName, pat))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		files = append(files, matches...)
 	}
-	if len(files) == 0 {
-		return nil
+	return files, nil
+}
+
+// HasLegacyState reports whether the workspace still holds state from a pre-multi-project core
+// (journal, snapshot, hub, index directly in .avairy), which AdoptLegacy turns into a project.
+func (s *Store) HasLegacyState() bool {
+	files, err := legacyFiles(s.root)
+	return err == nil && len(files) > 0
+}
+
+// AdoptLegacy turns a pre-multi-project core's state into project id with project dir dir, moving
+// the legacy state files into the project's state dir. dir may be the workspace root itself — the
+// legacy layout, where core ran inside the repo it served. Such a project spans the whole root, so
+// no further subfolder projects fit next to it (they'd overlap); external-path projects still do.
+//
+// Renames stay within one filesystem, so each move is atomic; after a crash midway the remaining
+// files are still legacy state and the next start adopts them into the same project.
+func (s *Store) AdoptLegacy(id, dir string) (Meta, error) {
+	if !ValidID(id) {
+		return Meta{}, ErrInvalidID
 	}
-	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
-		return err
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return Meta{}, err
 	}
-	for _, f := range files {
-		if err := os.Rename(f, filepath.Join(defaultDir, filepath.Base(f))); err != nil {
-			return err
+	files, err := legacyFiles(s.root)
+	if err != nil {
+		return Meta{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.meta[id]; ok {
+		return Meta{}, fmt.Errorf("%w: %s", ErrExists, id)
+	}
+	m := Meta{ID: id, Path: dir}
+	if dir == filepath.Join(s.root, id) {
+		m.Path = ""
+	}
+	for _, other := range s.meta {
+		if od := s.WorkDir(other); overlaps(s.WorkDir(m), od) {
+			return Meta{}, fmt.Errorf("%w: %s overlaps project %s (%s)", ErrOverlap, dir, other.ID, od)
 		}
 	}
-	return nil
+	if err := os.MkdirAll(s.StateDir(id), 0o700); err != nil {
+		return Meta{}, err
+	}
+	for _, f := range files {
+		if err := os.Rename(f, filepath.Join(s.StateDir(id), filepath.Base(f))); err != nil {
+			return Meta{}, err
+		}
+	}
+	return s.register(m)
 }

@@ -167,7 +167,30 @@ avairy core run --live \
    --send "create a task titled ping that requires os=linux"
 ```
 
-Everything that happens is appended to `.avairy/journal.jsonl`.
+Everything that happens is appended to the project's journal under `.avairy/projects/<id>/`.
+
+### Workspaces and projects
+
+Core runs in a **workspace**: one folder holding avairy's state (`.avairy/`) plus a subfolder per
+project — much like git worktrees. Each project has its own journal, task board, notes and synced
+files; its dir is the canonical working tree (and git repo) that agents work on.
+
+```sh
+mkdir ~/avairy && cd ~/avairy
+avairy project create api --clone git@example.com:acme/api.git   # → ~/avairy/api
+avairy project create web --init                                 # → ~/avairy/web (empty repo)
+avairy project create lib --path ~/git/lib                       # a repo that lives elsewhere
+avairy core run --project api
+```
+
+`avairy project list | create | set | archive | unarchive | delete` talks to the core running in
+the workspace (or a remote one via `--core`/`--join`), and edits the workspace directly when none
+runs. Core opens `--project <id>`, else the project it opened last, else the only one. For now core
+runs **one project at a time**; running several at once is in progress.
+
+`--workspace <dir>` still works: it opens the project living in that dir, registering it on first
+use. An existing pre-projects `.avairy/` is adopted automatically on first start — when core ran
+inside a git repo, that repo becomes a single-project workspace.
 
 ## Across machines (secure by default)
 
@@ -184,7 +207,8 @@ avairy core run --advertise <your-ip> --tls-auto --workspace ./project
 serves the control channel, the operator API, **and the MCP bus (at `/mcp`)** over HTTPS — all on
 that **one** port, so it's the only port remote nodes need to reach. (Use `--advertise-port` to pick
 a port other than 7700; omit `--advertise` entirely for a local-only core.) `--tls-auto` creates and
-persists a CA under `.avairy/`. `--workspace ./project` seeds the canonical workspace and keeps it
+persists a CA under `.avairy/`. `--workspace ./project` opens that dir as a project (see
+[Workspaces and projects](#workspaces-and-projects)): it seeds the canonical workspace and keeps it
 synced both ways, so every node gets a working copy and node edits flow back to your directory. (Use
 `avairy core serve …` for the same thing headless, with no TUI.)
 
@@ -475,7 +499,7 @@ authenticates the browser and the remote TUI.
   assigns. It reminds and routes — it never commands.
 - **Gating** — the human-in-the-loop policy: safe actions run free, risky ones block for approval
   (Claude via its PreToolUse hook, Codex via app-server approvals, Copilot/Grok via ACP).
-- **Journal** — an append-only, event-sourced log at `.avairy/journal.jsonl`. The board, blackboard,
+- **Journal** — an append-only, event-sourced log per project, under `.avairy/projects/<id>/`. The board, blackboard,
   and console history all rebuild from it; it replays on restart.
 
 ## Command reference
@@ -494,7 +518,8 @@ prints the full set; `avairy version` prints the build.
 | `--send <msg>`             | —        | One-shot: send to a local `alice`, print the journal, exit.                                                                             |
 | `--advertise <host>`       | —        | Host/IP remote nodes dial; setting it serves control + operator API + MCP bus (`/mcp`) on one port, bound `0.0.0.0`. Omit ⇒ local-only. |
 | `--advertise-port <port>`  | `7700`   | Port to bind (`0.0.0.0`) and advertise.                                                                                                 |
-| `--workspace <dir>`        | —        | Project dir to seed/sync into the canonical hub.                                                                                        |
+| `--project <id>`           | last/only | Project to open (see `avairy project`).                                                                                                 |
+| `--workspace <dir>`        | —        | Project dir to open; registered as a new project (named after the dir) on first use. Seeded/synced into the canonical hub.              |
 | `--tls-auto`               | off      | **Recommended:** self-manage a CA and serve control + bus over TLS (enables mTLS).                                                      |
 | `--allow-token-join`       | off      | Allow temporary token-based node enrollment (default: mTLS cert joins only).                                                            |
 | `--tls-cert` / `--tls-key` | —        | Serve the control channel with your own PEM cert/key instead.                                                                           |
@@ -538,6 +563,19 @@ plus a join for `tui connect`. (Both take `--advertise-port` to override the def
 | `--core <url>`                        | Core control API URL (if not using a join).                                      |
 | `--token <tok>`                       | Operator API token.                                                              |
 | `--ca <file>` / `--insecure`          | Trust a PEM CA for an https core / skip verification (dev only).                 |
+
+### `avairy project` (manage the workspace's projects)
+
+Run in the workspace root. Uses the core running there, else edits the workspace directly; the
+`tui connect` flags above target a remote core instead.
+
+| Command                                                   | What it does                                                                            |
+|-----------------------------------------------------------|-----------------------------------------------------------------------------------------|
+| `list`                                                    | List projects with state and dir.                                                       |
+| `create <id> [--init \| --clone <url> \| --path <dir>]`    | Register a project: new empty repo, a clone, an external dir, or adopt `./<id>`.        |
+| `set <id> [--name …] [--description …]`                   | Edit display name / description.                                                        |
+| `archive <id>` / `unarchive <id>`                         | Make a project read-only and back (the open one can't be archived).                     |
+| `delete <id> [--purge-dir] [--yes]`                       | Delete an archived project's state; its dir is kept unless `--purge-dir` (never external). |
 
 ## Project status
 

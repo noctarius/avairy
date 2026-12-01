@@ -1,9 +1,12 @@
 package project
 
 import (
+	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -13,40 +16,110 @@ func TestValidID(t *testing.T) {
 			t.Errorf("ValidID(%q) = false, want true", id)
 		}
 	}
-	for _, id := range []string{"", "-api", "API", "a_b", "a/b", "a.b", string(make([]byte, 64))} {
+	for _, id := range []string{"", "-api", "API", "a_b", "a/b", "a.b", ".avairy", strings.Repeat("a", 64)} {
 		if ValidID(id) {
 			t.Errorf("ValidID(%q) = true, want false", id)
 		}
 	}
 }
 
-func TestOpenCreatesDefault(t *testing.T) {
-	s, err := Open(t.TempDir())
+func TestSlugID(t *testing.T) {
+	for in, want := range map[string]string{
+		"My Repo":               "my-repo",
+		"api_server.v2":         "api-server-v2",
+		"--x--":                 "x",
+		"...":                   "project",
+		strings.Repeat("a", 70): strings.Repeat("a", 63),
+	} {
+		if got := SlugID(in); got != want {
+			t.Errorf("SlugID(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func mustOpen(t *testing.T, root string) *Store {
+	t.Helper()
+	s, err := Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	list := s.List()
-	if len(list) != 1 || list[0].ID != DefaultID {
-		t.Fatalf("List() = %+v, want only the default project", list)
+	return s
+}
+
+func TestCreateModes(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	s := mustOpen(t, root)
+	if len(s.List()) != 0 {
+		t.Fatalf("fresh workspace has projects: %+v", s.List())
+	}
+
+	// Adopting needs the subfolder to exist.
+	if _, err := s.Create(ctx, Spec{ID: "api"}); !errors.Is(err, ErrNoDir) {
+		t.Fatalf("adopt missing dir err = %v, want ErrNoDir", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.Create(ctx, Spec{ID: "api", Name: "API"})
+	if err != nil || m.Path != "" || s.WorkDir(m) != filepath.Join(s.Root(), "api") {
+		t.Fatalf("adopt = %+v (dir %s), %v", m, s.WorkDir(m), err)
+	}
+	if _, err := s.Create(ctx, Spec{ID: "api"}); !errors.Is(err, ErrExists) {
+		t.Fatalf("duplicate err = %v, want ErrExists", err)
+	}
+	if _, err := s.Create(ctx, Spec{ID: "Bad"}); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("invalid id err = %v, want ErrInvalidID", err)
+	}
+	if _, err := s.Create(ctx, Spec{ID: "x", Init: true, Clone: "u"}); err == nil {
+		t.Fatal("init+clone accepted")
+	}
+
+	// External path: absolute only, must not overlap a project or the state dir.
+	ext := t.TempDir()
+	if _, err := s.Create(ctx, Spec{ID: "rel", Path: "relative"}); err == nil {
+		t.Fatal("relative path accepted")
+	}
+	if _, err := s.Create(ctx, Spec{ID: "inner", Path: filepath.Join(s.Root(), "api", "sub")}); !errors.Is(err, ErrOverlap) {
+		t.Fatalf("nested path err = %v, want ErrOverlap", err)
+	}
+	if _, err := s.Create(ctx, Spec{ID: "outer", Path: filepath.Dir(s.Root())}); !errors.Is(err, ErrOverlap) {
+		t.Fatalf("ancestor path err = %v, want ErrOverlap", err)
+	}
+	if m, err := s.Create(ctx, Spec{ID: "lib", Path: ext}); err != nil || s.WorkDir(m) != ext {
+		t.Fatalf("external = %+v, %v", m, err)
+	}
+
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	if _, err := s.Create(ctx, Spec{ID: "fresh", Init: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), "fresh", ".git")); err != nil {
+		t.Fatalf("init didn't create a repo: %v", err)
+	}
+	if _, err := s.Create(ctx, Spec{ID: "copy", Clone: filepath.Join(s.Root(), "fresh")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), "copy", ".git")); err != nil {
+		t.Fatalf("clone didn't create a repo: %v", err)
+	}
+	if _, err := s.Create(ctx, Spec{ID: "evil", Clone: "--upload-pack=x"}); err == nil {
+		t.Fatal("flag-like clone url accepted")
 	}
 }
 
 func TestLifecycle(t *testing.T) {
-	dir := t.TempDir()
-	s, err := Open(dir)
-	if err != nil {
+	ctx := context.Background()
+	root := t.TempDir()
+	s := mustOpen(t, root)
+	if err := os.Mkdir(filepath.Join(root, "api"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(Meta{ID: "Bad ID"}); !errors.Is(err, ErrInvalidID) {
-		t.Fatalf("Create(invalid) err = %v, want ErrInvalidID", err)
-	}
-	if _, err := s.Create(Meta{ID: "api", Name: "API", Workspace: "/src/api"}); err != nil {
+	if _, err := s.Create(ctx, Spec{ID: "api", Name: "API"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(Meta{ID: "api"}); !errors.Is(err, ErrExists) {
-		t.Fatalf("Create(dup) err = %v, want ErrExists", err)
-	}
-
 	desc := "the REST service"
 	m, err := s.Update("api", Patch{Description: &desc})
 	if err != nil || m.Description != desc || m.Name != "API" {
@@ -54,7 +127,7 @@ func TestLifecycle(t *testing.T) {
 	}
 
 	// Delete requires archiving first; archived projects are read-only.
-	if err := s.Delete("api"); !errors.Is(err, ErrNotArchived) {
+	if err := s.Delete("api", false); !errors.Is(err, ErrNotArchived) {
 		t.Fatalf("Delete(active) err = %v, want ErrNotArchived", err)
 	}
 	if m, err = s.Archive("api"); err != nil || !m.Archived || m.ArchivedAt == nil {
@@ -65,85 +138,134 @@ func TestLifecycle(t *testing.T) {
 	}
 
 	// Metadata survives a reopen.
-	s2, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, ok := s2.Get("api")
-	if !ok || got.Workspace != "/src/api" || got.Description != desc || !got.Archived {
+	s2 := mustOpen(t, root)
+	if got, ok := s2.Get("api"); !ok || got.Description != desc || !got.Archived {
 		t.Fatalf("reopened Get = %+v, %v", got, ok)
 	}
-	if ids := s2.List(); len(ids) != 2 || ids[0].ID != DefaultID || ids[1].ID != "api" {
-		t.Fatalf("List order = %+v", ids)
-	}
-
 	if m, err = s2.Unarchive("api"); err != nil || m.Archived {
 		t.Fatalf("Unarchive = %+v, %v", m, err)
 	}
 	if _, err := s2.Archive("api"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s2.Delete("api"); err != nil {
+
+	// Deleting keeps the project dir (the operator's code) unless asked to purge it.
+	if err := s2.Delete("api", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s2.Get("api"); ok {
 		t.Fatal("deleted project still listed")
 	}
-	if _, err := os.Stat(s2.Dir("api")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("project dir left behind: %v", err)
+	if _, err := os.Stat(s2.StateDir("api")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("project state left behind: %v", err)
 	}
-}
+	if _, err := os.Stat(filepath.Join(root, "api")); err != nil {
+		t.Fatalf("project dir removed without purge: %v", err)
+	}
 
-func TestDefaultIsProtected(t *testing.T) {
-	s, err := Open(t.TempDir())
-	if err != nil {
+	// Re-adopt the same dir, then delete with purge.
+	if _, err := s2.Create(ctx, Spec{ID: "api"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Archive(DefaultID); !errors.Is(err, ErrDefault) {
-		t.Fatalf("Archive(default) err = %v, want ErrDefault", err)
+	if _, err := s2.Archive("api"); err != nil {
+		t.Fatal(err)
 	}
-	if err := s.Delete(DefaultID); !errors.Is(err, ErrDefault) {
-		t.Fatalf("Delete(default) err = %v, want ErrDefault", err)
+	if err := s2.Delete("api", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "api")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("purge left the project dir: %v", err)
 	}
 }
 
-func TestMigrateLegacy(t *testing.T) {
-	dir := t.TempDir()
+func TestDeleteNeverPurgesExternalDir(t *testing.T) {
+	s := mustOpen(t, t.TempDir())
+	ext := t.TempDir()
+	if _, err := s.Create(context.Background(), Spec{ID: "lib", Path: ext}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Archive("lib"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete("lib", true); err == nil {
+		t.Fatal("purging an external dir succeeded")
+	}
+	if _, ok := s.Get("lib"); !ok {
+		t.Fatal("refused purge still deleted the project")
+	}
+	if _, err := os.Stat(ext); err != nil {
+		t.Fatalf("external dir touched: %v", err)
+	}
+}
+
+func TestCurrent(t *testing.T) {
+	s := mustOpen(t, t.TempDir())
+	if s.Current() != "" {
+		t.Fatalf("Current() = %q on a fresh workspace", s.Current())
+	}
+	if err := s.SetCurrent("api"); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustOpen(t, s.Root()).Current(); got != "api" {
+		t.Fatalf("Current() = %q, want api", got)
+	}
+}
+
+func TestAdoptLegacy(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, StateDirName)
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	legacy := []string{"journal.jsonl", "journal-1-10.jsonl.gz", "journal-11-20.jsonl", "snapshot.json", "hub.json", "index.db", "index.db-wal"}
 	global := []string{"ca.crt", "ca.key", "server.log", "join", "operator-join", ".gitignore"}
 	for _, f := range append(append([]string{}, legacy...), global...) {
-		if err := os.WriteFile(filepath.Join(dir, f), []byte(f), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(state, f), []byte(f), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	s, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
+	s := mustOpen(t, root)
+	if !s.HasLegacyState() {
+		t.Fatal("legacy state not detected")
 	}
-	def := s.Dir(DefaultID)
+	// Legacy layout: core ran inside the repo, so the root itself is the project dir.
+	m, err := s.AdoptLegacy("repo", root)
+	if err != nil || s.WorkDir(m) != s.Root() {
+		t.Fatalf("AdoptLegacy = %+v (dir %s), %v", m, s.WorkDir(m), err)
+	}
+	if s.HasLegacyState() {
+		t.Fatal("legacy state still detected after adoption")
+	}
 	for _, f := range legacy {
-		if _, err := os.Stat(filepath.Join(def, f)); err != nil {
-			t.Errorf("%s not moved into the default project: %v", f, err)
-		}
-		if _, err := os.Stat(filepath.Join(dir, f)); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("%s still in the state dir", f)
+		if _, err := os.Stat(filepath.Join(s.StateDir("repo"), f)); err != nil {
+			t.Errorf("%s not moved into the project: %v", f, err)
 		}
 	}
 	for _, f := range global {
-		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+		if _, err := os.Stat(filepath.Join(state, f)); err != nil {
 			t.Errorf("core-global %s moved away: %v", f, err)
 		}
 	}
 
-	// A second open must not move anything again (e.g. a fresh global file named like legacy state
-	// written by an older binary is left alone once the default project exists).
-	if err := os.WriteFile(filepath.Join(dir, "hub.json"), []byte("stray"), 0o600); err != nil {
+	// A project spanning the root leaves no room for subfolder projects.
+	if err := os.Mkdir(filepath.Join(root, "web"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(dir); err != nil {
+	if _, err := s.Create(context.Background(), Spec{ID: "web"}); !errors.Is(err, ErrOverlap) {
+		t.Fatalf("subfolder next to a root-spanning project err = %v, want ErrOverlap", err)
+	}
+}
+
+func TestRootAsSingleProject(t *testing.T) {
+	s := mustOpen(t, t.TempDir())
+	m, err := s.Create(context.Background(), Spec{ID: "repo", Path: s.Root()})
+	if err != nil || s.WorkDir(m) != s.Root() {
+		t.Fatalf("root project = %+v, %v", m, err)
+	}
+	if err := os.Mkdir(filepath.Join(s.Root(), "web"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if raw, _ := os.ReadFile(filepath.Join(def, "hub.json")); string(raw) != "hub.json" {
-		t.Fatalf("migration ran twice: default hub.json = %q", raw)
+	if _, err := s.Create(context.Background(), Spec{ID: "web"}); !errors.Is(err, ErrOverlap) {
+		t.Fatalf("subfolder in a single-project workspace err = %v, want ErrOverlap", err)
 	}
 }
