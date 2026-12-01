@@ -47,6 +47,9 @@ type EnrollRequest struct {
 	NodeID string            `json:"nodeId"`
 	OS     string            `json:"os"`
 	Caps   map[string]string `json:"caps"`
+	// Projects are the projects the node's agent works in (one session each); empty → core's
+	// primary project.
+	Projects []string `json:"projects,omitempty"`
 }
 
 // InboxMessage is a bus message addressed to a node's agent, delivered over the channel.

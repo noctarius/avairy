@@ -30,12 +30,13 @@ type Node struct {
 	// restart drops its session). Enable only for mTLS nodes: cert auth is stateless on core
 	// (needs just the persisted CA), so re-enroll succeeds without the lost bound-token map.
 	ReenrollOnExpiry bool
+	// Project is the project this client syncs and talks for (sent as HeaderProject); "" → core's
+	// primary project. Clients made with ForProject share one enrollment.
+	Project string
+
+	en *enrollment // shared by every per-project client of one node
 
 	mu          sync.Mutex
-	session     string
-	enrollOS    string
-	enrollToken string
-	enrollCaps  map[string]string
 	base        map[string]uint64
 	stamps      workspace.Stamps // last-synced file stamps, to skip unchanged files
 	ignore      workspace.Ignore
@@ -50,6 +51,17 @@ type Node struct {
 	reconfigs   []ReconfigureCommand // model/effort changes from core; TakeReconfigures drains
 	compact     bool             // a pending "compact your agent's context" from core; TakeCompact drains
 	clearSess   bool             // a pending "clear session + respawn fresh" from core; TakeClearSession drains
+}
+
+// enrollment is a node's identity at core: its credentials and current session token. One node
+// enrolls once; its per-project clients (ForProject) share this.
+type enrollment struct {
+	mu       sync.Mutex
+	session  string
+	os       string
+	token    string
+	caps     map[string]string
+	projects []string
 
 	reMu sync.Mutex // serializes re-enrollment so concurrent 401s don't stampede
 }
@@ -60,6 +72,7 @@ func NewNode(coreURL, id string) *Node {
 		CoreURL:     strings.TrimRight(coreURL, "/"),
 		HTTP:        http.DefaultClient,
 		ID:          id,
+		en:          &enrollment{},
 		base:        make(map[string]uint64),
 		stamps:      make(workspace.Stamps),
 		ignore:      workspace.DefaultIgnore(),
@@ -71,20 +84,41 @@ func NewNode(coreURL, id string) *Node {
 
 // Enroll joins the core (one-time token, or an mTLS client cert presented by n.HTTP) and stores
 // the session token. The credentials are remembered so the node can re-enroll later. The node
-// id (n.ID) is also the agent's bus identity.
+// id (n.ID) is also the agent's bus identity. The agent joins n.Project, or core's primary project.
 func (n *Node) Enroll(token, os string, caps map[string]string) error {
-	n.mu.Lock()
-	n.enrollToken, n.enrollOS, n.enrollCaps = token, os, caps
-	n.mu.Unlock()
+	var projects []string
+	if n.Project != "" {
+		projects = []string{n.Project}
+	}
+	return n.EnrollProjects(token, os, caps, projects)
+}
+
+// EnrollProjects is Enroll for an agent working in several projects (one session each); talk to
+// each through ForProject(id).
+func (n *Node) EnrollProjects(token, os string, caps map[string]string, projects []string) error {
+	n.en.mu.Lock()
+	n.en.token, n.en.os, n.en.caps, n.en.projects = token, os, caps, projects
+	n.en.mu.Unlock()
 	return n.enroll(context.Background())
+}
+
+// ForProject returns a client for project id that shares this node's enrollment (identity, session,
+// transport) but keeps its own sync state — one per project session.
+func (n *Node) ForProject(id string) *Node {
+	p := NewNode(n.CoreURL, n.ID)
+	p.HTTP = n.HTTP
+	p.ReenrollOnExpiry = n.ReenrollOnExpiry
+	p.Project = id
+	p.en = n.en
+	return p
 }
 
 // enroll performs (or repeats) enrollment with the remembered credentials. It calls doPost
 // directly so a 401 here doesn't recurse into re-enrollment.
 func (n *Node) enroll(ctx context.Context) error {
-	n.mu.Lock()
-	req := EnrollRequest{Token: n.enrollToken, NodeID: n.ID, OS: n.enrollOS, Caps: n.enrollCaps}
-	n.mu.Unlock()
+	n.en.mu.Lock()
+	req := EnrollRequest{Token: n.en.token, NodeID: n.ID, OS: n.en.os, Caps: n.en.caps, Projects: n.en.projects}
+	n.en.mu.Unlock()
 	var resp EnrollResponse
 	if _, err := n.doPost(ctx, PathEnroll, "", req, &resp); err != nil {
 		return err
@@ -92,9 +126,9 @@ func (n *Node) enroll(ctx context.Context) error {
 	if resp.SessionToken == "" {
 		return errors.New("control: enrollment returned no session token")
 	}
-	n.mu.Lock()
-	n.session = resp.SessionToken
-	n.mu.Unlock()
+	n.en.mu.Lock()
+	n.en.session = resp.SessionToken
+	n.en.mu.Unlock()
 	return nil
 }
 
@@ -502,6 +536,7 @@ func (n *Node) PullBundle(ctx context.Context, have []string) ([]byte, error) {
 	if s := n.sess(); s != "" {
 		req.Header.Set("Authorization", "Bearer "+s)
 	}
+	n.setProject(req)
 	resp, err := n.HTTP.Do(req)
 	if err != nil {
 		return nil, err
@@ -528,7 +563,8 @@ func (n *Node) PostEvents(events []AgentEventReport) error {
 
 // MCPProxy returns a handler that reverse-proxies the local MCP endpoint to the core bus,
 // stamping the agent's bus identity. Agents on the node connect here (localhost); the core
-// never sees the network topology (DESIGN.md §4).
+// never sees the network topology (DESIGN.md §4). For a project client the request goes to that
+// project's bus (/mcp/<project>), so the agent can't reach — or pick — another project.
 func (n *Node) MCPProxy(coreBaseURL, agentID string) (http.Handler, error) {
 	target, err := url.Parse(strings.TrimRight(coreBaseURL, "/"))
 	if err != nil {
@@ -537,6 +573,11 @@ func (n *Node) MCPProxy(coreBaseURL, agentID string) (http.Handler, error) {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			if n.Project != "" {
+				// The agent's local endpoint is /mcp; send it to this project's bus instead.
+				pr.Out.URL.Path = strings.TrimSuffix(target.Path, "/") + "/mcp/" + url.PathEscape(n.Project)
+				pr.Out.URL.RawPath = ""
+			}
 			pr.Out.Host = target.Host
 			pr.Out.Header.Set("X-Avairy-Agent", agentID)
 		},
@@ -550,9 +591,16 @@ func (n *Node) MCPProxy(coreBaseURL, agentID string) (http.Handler, error) {
 }
 
 func (n *Node) sess() string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.session
+	n.en.mu.Lock()
+	defer n.en.mu.Unlock()
+	return n.en.session
+}
+
+// setProject stamps the project this client talks for (none → core's primary project).
+func (n *Node) setProject(req *http.Request) {
+	if n.Project != "" {
+		req.Header.Set(HeaderProject, n.Project)
+	}
 }
 
 func (n *Node) post(path, session string, body, out any) error {
@@ -575,8 +623,8 @@ func (n *Node) postCtx(ctx context.Context, path, session string, body, out any)
 // reenroll re-runs enrollment with the remembered credentials, serialized so concurrent 401s
 // (heartbeat + sync) don't stampede core with redundant enrollments.
 func (n *Node) reenroll(ctx context.Context) error {
-	n.reMu.Lock()
-	defer n.reMu.Unlock()
+	n.en.reMu.Lock()
+	defer n.en.reMu.Unlock()
 	return n.enroll(ctx)
 }
 
@@ -594,6 +642,7 @@ func (n *Node) doPost(ctx context.Context, path, session string, body, out any) 
 	if session != "" {
 		req.Header.Set("Authorization", "Bearer "+session)
 	}
+	n.setProject(req)
 	resp, err := n.HTTP.Do(req)
 	if err != nil {
 		return 0, err
