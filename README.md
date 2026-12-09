@@ -215,6 +215,14 @@ the box in the dialog) to start empty. That old core's CA and join files aren't 
 nodes join the new core again.
 ## Across machines (secure by default)
 
+**Clearing history.** After a long session you can drop a project's journal — the consoles'
+transcript, search and the history on disk — while keeping its tasks, notes, pending approvals, files
+and the agents' own sessions: `avairy project history <id>` shows its size, `avairy project history
+clear <id> [--keep 2000 | 7d | 12h] [--export backup.tar.gz]` clears it (the web console has the same in
+⚙ → History). Sequence numbers continue, consoles reload onto the trimmed history, and who cleared it
+is recorded. It needs `projects.manage` and can't be undone. For automatic pruning see
+`--journal-retain` / `--journal-retain-mb`.
+
 The recommended path uses a **self-managed CA and mutual TLS** — every node authenticates with a
 client certificate, so there's no shared secret to leak and the channel is encrypted end to end.
 

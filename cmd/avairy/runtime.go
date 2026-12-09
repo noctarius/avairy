@@ -61,6 +61,7 @@ type projectRuntime struct {
 	mcpHTTP   http.Handler // the project's MCP bus endpoint
 	consults  *consultMgr
 	channel   *control.Channel // nil when the control API isn't served
+	index     *index.Index     // the journal search index (nil when it couldn't be opened)
 
 	cleanups []func() // run in reverse on stop
 }
@@ -267,6 +268,10 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 	rt.svc = svc
 	svc.ProjectOpen = rs.isPrimary
 	svc.ProjectChanged = rs.projectChanged
+	svc.History = func(pid string) (journal.Stats, error) {
+		return projectHistory(d.store, pid)
+	}
+	svc.ClearProjectHistory = rs.clearHistory
 	svc.Control = rs.controlState
 	rs.mu.Lock()
 	svc.NewToken = rs.newToken
@@ -329,6 +334,7 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 		d.httpLog.Printf("avairy: project %s: open journal index (search disabled): %v", id, err)
 	} else {
 		ix = opened
+		rt.index = ix
 		svc.JournalIndex = ix
 		go ix.Run(ctx, p.dir, jrnl)
 		rt.cleanups = append(rt.cleanups, func() {
@@ -560,6 +566,17 @@ func (rs *runtimes) agentProjects() map[string][]string {
 }
 
 // nodeOnline reports whether a node is enrolled and live (false when nodes can't connect).
+// clearHistory clears a running project's history; a stopped one is cleared offline.
+func (rs *runtimes) clearHistory(id, keep, by string) (operator.ClearResult, error) {
+	if rt := rs.get(id); rt != nil {
+		return clearHistory(rt.coreProject, rt.index, keep, by)
+	}
+	if _, ok := rs.deps.store.Get(id); !ok {
+		return operator.ClearResult{}, fmt.Errorf("%w: %s", project.ErrNotFound, id)
+	}
+	return clearHistoryOffline(rs.deps.store, id, keep)
+}
+
 // nodeItems lists the nodes core knows for the consoles. A node that joined without --project
 // works in the primary project only.
 func (rs *runtimes) nodeItems() []operator.NodeItem {

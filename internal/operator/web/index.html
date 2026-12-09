@@ -1404,6 +1404,37 @@
               el("div", { className: "hint", textContent: "The export holds the project's journal, board, notes and synced files, plus a git bundle of its repo. The primary project (the one core opened first) can't be archived while core runs." }),
             ),
           );
+          // History: the journal on disk, with a way to drop it (tasks, notes and files stay).
+          const hist = el("div", { className: "hint", textContent: "loading…" });
+          api("GET", "/operator/projects/" + encodeURIComponent(id) + "/history").then(
+            (st) => {
+              hist.textContent = st.records
+                ? `${st.records.toLocaleString()} records · ${(st.bytes / 1048576).toFixed(1)} MB on disk · since ${when(st.oldest)}`
+                : "no history on disk";
+            },
+            (e) => (hist.textContent = e.message),
+          );
+          const keepSel = el("select");
+          for (const [v, t] of [["", "everything"], ["1000", "all but the last 1,000 records"], ["7d", "all but the last 7 days"], ["1d", "all but the last day"]])
+            keepSel.append(el("option", { value: v, textContent: t }));
+          const clear = el("button", { className: "danger small", textContent: "Clear history…", type: "button" });
+          clear.onclick = () =>
+            guard(err, async () => {
+              const typed = prompt(
+                "Clear " + keepSel.options[keepSel.selectedIndex].text + " of " + id + "'s history? Tasks, notes, approvals and files are kept; the transcript, search and journal on disk are not. This can't be undone (download the export first if you want a copy). Type the project id to confirm:",
+              );
+              if (typed !== id) return;
+              const res = await api("POST", "/operator/projects/" + encodeURIComponent(id) + "/history/clear", { keep: keepSel.value });
+              hist.textContent = `dropped ${res.dropped.toLocaleString()} records`;
+            });
+          body.append(
+            el("section", {},
+              el("h4", { textContent: "History" }),
+              hist,
+              el("div", { className: "row" }, el("span", { textContent: "drop" }), keepSel, clear),
+              el("div", { className: "hint", textContent: "Drops the conversation and event history (the consoles' transcript, search, the journal on disk). Tasks, notes, pending approvals, files and the agents' own sessions are kept." }),
+            ),
+          );
           const archived = projects.filter((p) => p.archived);
           if (archived.length) {
             const tbl = el("table", { className: "ptable" });
@@ -2257,6 +2288,11 @@
             // Another operator's ruling is worth a line; your own is already visible to you.
             if (d.by && d.by !== myName && d.decision !== "timeout")
               rec._sys = `${d.by} ruled ${d.decision} on ${actor}'s ${d.kind}${d.project ? " [" + d.project + "]" : ""}: ${d.summary || ""}`;
+            break;
+          case "history_cleared":
+            rec._sys = `${byWho(d.by) || "you "}cleared the project history (${d.dropped || 0} records)`;
+            // Arriving live, it means this transcript is now stale: reload onto the trimmed history.
+            if (booted) setTimeout(() => location.reload(), 800);
             break;
           case "git_commit":
             if (d.hash) rec._sys = `${byWho(d.by)}committed ${String(d.hash).slice(0, 8)} — ${d.message || ""}`;

@@ -173,6 +173,18 @@ func openCoreProject(store *project.Store, m project.Meta, pr *progress) (*coreP
 	} else if fi, err := os.Stat(p.workDir); err != nil || !fi.IsDir() {
 		return nil, errors.Join(fmt.Errorf("project %s: dir %s is missing", m.ID, p.workDir), err)
 	}
+	return openProjectState(store, m, pr)
+}
+
+// openCoreProjectState opens a project's journal and views without running it — also an archived
+// one, or one whose dir is gone (offline history clearing).
+func openCoreProjectState(store *project.Store, m project.Meta) (*coreProject, error) {
+	return openProjectState(store, m, nil)
+}
+
+// openProjectState opens project m's journal, bus, board and MCP server from its state dir.
+func openProjectState(store *project.Store, m project.Meta, pr *progress) (*coreProject, error) {
+	p := &coreProject{meta: m, dir: store.StateDir(m.ID), workDir: store.WorkDir(m)}
 
 	p.jrnl = journal.NewMemory()
 	if f, err := journal.OpenFile(filepath.Join(p.dir, journal.HotName)); err == nil {

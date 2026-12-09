@@ -16,6 +16,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"avairy/internal/control"
+	"avairy/internal/journal"
 	"avairy/internal/operator"
 	"avairy/internal/project"
 )
@@ -35,6 +36,8 @@ type projectAPI interface {
 	AttachProject(id, agentID string) error
 	ExportProject(ctx context.Context, id string, w io.Writer) error
 	DetachProject(id, agentID string) error
+	HistoryStats(id string) (journal.Stats, error)
+	ClearHistory(id, keep string) (operator.ClearResult, error)
 }
 
 // projectCommand manages the projects a running core hosts (PROPOSAL-MULTI-PROJECT.md §9) through
@@ -116,6 +119,29 @@ func projectCommand() *cli.Command {
 				},
 			},
 			{
+				Name: "history", Usage: "show a project's journal history (records, size, oldest), or clear it", ArgsUsage: "<id>",
+				Flags: operatorConnFlags(),
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					return withProjectClient(cmd, showHistory)
+				},
+				Commands: []*cli.Command{
+					{
+						Name: "clear", Usage: "drop a project's journal history — tasks, notes and files are kept", ArgsUsage: "<id>",
+						Description: "Drops the conversation/event history: the consoles' backfill, search and the journal on disk.\n" +
+							"Tasks, notes, pending approvals, files and the agents' own sessions are kept. It can't be undone:\n" +
+							"pass --export to save the project first.",
+						Flags: append(operatorConnFlags(),
+							&cli.StringFlag{Name: "keep", Usage: "keep recent history: a record count (2000), days (7d) or a duration (12h); default: none"},
+							&cli.StringFlag{Name: "export", Usage: "first save the project's export (.tar.gz) to this file"},
+							&cli.BoolFlag{Name: "yes", Usage: "skip the confirmation prompt"},
+						),
+						Action: func(_ context.Context, cmd *cli.Command) error {
+							return withProjectClient(cmd, clearProjectHistory)
+						},
+					},
+				},
+			},
+			{
 				Name: "delete", Usage: "permanently delete an archived project's state (its dir is kept)", ArgsUsage: "<id>",
 				Flags: append(operatorConnFlags(),
 					&cli.BoolFlag{Name: "purge-dir", Usage: "also delete the project dir <root>/<id> (never an external --path dir); refused if it has uncommitted changes or commits no remote has"},
@@ -170,7 +196,15 @@ func withLocalProjects(cmd *cli.Command, fn func(*cli.Command, projectAPI) error
 	if cj != nil {
 		defer cj.Close()
 	}
-	return fn(cmd, &operator.Services{Projects: store, CoreJournal: logOf(cj)})
+	return fn(cmd, &operator.Services{
+		Projects: store, CoreJournal: logOf(cj),
+		History: func(id string) (journal.Stats, error) {
+			return projectHistory(store, id)
+		},
+		ClearProjectHistory: func(id, keep, _ string) (operator.ClearResult, error) {
+			return clearHistoryOffline(store, id, keep)
+		},
+	})
 }
 
 // isDialError reports whether err means nothing is listening (as opposed to an API error).
@@ -367,5 +401,66 @@ func exportProject(cmd *cli.Command, c projectAPI) error {
 		return err
 	}
 	fmt.Printf("exported project %s to %s\n", id, file)
+	return nil
+}
+
+func showHistory(cmd *cli.Command, c projectAPI) error {
+	id, err := projectID(cmd)
+	if err != nil {
+		return err
+	}
+	st, err := c.HistoryStats(id)
+	if err != nil {
+		return err
+	}
+	if st.Records == 0 {
+		fmt.Printf("%s: no history on disk\n", id)
+		return nil
+	}
+	fmt.Printf("%s: %s records (seq %d–%d), %.1f MB in %d segment(s), oldest %s\n",
+		id, thousands(int(st.Records)), st.First, st.Head, float64(st.Bytes)/(1<<20), st.Segments, st.Oldest.Local().Format("2006-01-02 15:04"))
+	return nil
+}
+
+func clearProjectHistory(cmd *cli.Command, c projectAPI) error {
+	id, err := projectID(cmd)
+	if err != nil {
+		return err
+	}
+	keep := cmd.String("keep")
+	if _, _, err := parseKeep(keep); err != nil {
+		return err
+	}
+	if out := cmd.String("export"); out != "" {
+		f, err := os.OpenFile(out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		if err := c.ExportProject(context.Background(), id, f); err != nil {
+			f.Close()
+			os.Remove(out)
+			return fmt.Errorf("export (history not cleared): %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		fmt.Printf("exported %s to %s\n", id, out)
+	}
+	if !cmd.Bool("yes") {
+		what := "ALL of its history"
+		if keep != "" {
+			what = "its history except the last " + keep
+		}
+		fmt.Printf("Drop %s from project %s? Tasks, notes and files are kept; this can't be undone. Type the project id to confirm: ", what, id)
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		if strings.TrimSpace(line) != id {
+			return errors.New("not confirmed — nothing cleared")
+		}
+	}
+	res, err := c.ClearHistory(id, keep)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("cleared %s: dropped %s records (history now starts at seq %d)\n", id, thousands(int(res.Dropped)), res.KeptFrom)
 	return nil
 }

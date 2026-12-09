@@ -213,6 +213,8 @@ func (s *Server) registerProjectRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+PathProjects+"/{id}/export", s.onProject(PermManage, s.handleExport))
 	mux.HandleFunc("POST "+PathProjects+"/{id}/attach", s.onProject(PermAttach, s.handleAttach))
 	mux.HandleFunc("POST "+PathProjects+"/{id}/detach", s.onProject(PermAttach, s.handleDetach))
+	mux.HandleFunc("GET "+PathProjects+"/{id}/history", s.onProject(PermView, s.handleHistory))
+	mux.HandleFunc("POST "+PathProjects+"/{id}/history/clear", s.onProject(PermManage, s.handleClearHistory))
 }
 
 // onProject authenticates a request and requires perm in the project named by its {id}.
@@ -448,4 +450,69 @@ func (c *Client) DeleteProject(id string, purgeDir, force bool) error {
 		path += "?" + q.Encode()
 	}
 	return c.send(http.MethodDelete, path, nil, nil)
+}
+
+// ClearResult reports a history clear: how many records were dropped and the first seq kept.
+type ClearResult struct {
+	Dropped  uint64 `json:"dropped"`
+	KeptFrom uint64 `json:"keptFrom"`
+}
+
+// HistoryStats summarizes project id's journal on disk.
+func (s *Services) HistoryStats(id string) (journal.Stats, error) {
+	if s.History == nil {
+		return journal.Stats{}, ErrNoProjects
+	}
+	return s.History(id)
+}
+
+// ClearHistory drops project id's journal history (all, or all but keep: a record count, "7d" or a
+// duration), keeping its tasks and notes. Recorded as done by the principal.
+func (s *Services) ClearHistory(id, keep string) (ClearResult, error) {
+	if s.ClearProjectHistory == nil {
+		return ClearResult{}, ErrNoProjects
+	}
+	res, err := s.ClearProjectHistory(id, keep, s.who().Name)
+	if err == nil && s.CoreJournal != nil {
+		s.CoreJournal.Append(journal.KindSystem, "human", map[string]any{"event": "history_cleared", "project": id, "by": s.who().Name, "dropped": res.Dropped})
+	}
+	return res, err
+}
+
+func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
+	st, err := s.as(r).HistoryStats(r.PathValue("id"))
+	if err != nil {
+		writeProjectError(w, err)
+		return
+	}
+	writeJSON(w, st)
+}
+
+func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Keep string `json:"keep"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	res, err := s.as(r).ClearHistory(r.PathValue("id"), req.Keep)
+	if err != nil {
+		writeProjectError(w, err)
+		return
+	}
+	writeJSON(w, res)
+}
+
+// HistoryStats asks core for project id's journal stats.
+func (c *Client) HistoryStats(id string) (journal.Stats, error) {
+	var out journal.Stats
+	err := c.get(PathProjects+"/"+id+"/history", &out)
+	return out, err
+}
+
+// ClearHistory asks core to clear project id's history (keep "" → all of it).
+func (c *Client) ClearHistory(id, keep string) (ClearResult, error) {
+	var out ClearResult
+	err := c.post(PathProjects+"/"+id+"/history/clear", map[string]string{"keep": keep}, &out)
+	return out, err
 }

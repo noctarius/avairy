@@ -218,3 +218,63 @@ func TestConsolePageForStoppedProject(t *testing.T) {
 		}
 	}
 }
+
+// Clearing a project's history drops its journal (but for what's kept) while its tasks survive, also
+// across a restart, and the sequence goes on.
+func TestClearHistoryKeepsState(t *testing.T) {
+	root := t.TempDir()
+	store, err := project.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := os.Mkdir(filepath.Join(root, "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.Create(ctx, project.Spec{ID: "api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := newRuntimes(ctx, runtimeDeps{store: store, model: "haiku", httpLog: log.New(io.Discard, "", 0)})
+	rt, err := rs.start(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.board.Post("human", "keep me", nil, nil)
+	for i := 0; i < 30; i++ {
+		rt.jrnl.Append(journal.KindSystem, "t", map[string]any{"i": i})
+	}
+	head := rt.jrnl.Head()
+	res, err := rt.svc.ClearHistory("api", "5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.KeptFrom != head-4 || res.Dropped != head-5 {
+		t.Fatalf("clear = %+v (head %d)", res, head)
+	}
+	st, err := rt.svc.HistoryStats("api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.First != head-4 || st.Head != head+1 {
+		t.Fatalf("stats after clear = %+v", st)
+	}
+	if !journalMentions(rt.jrnl, "history_cleared") {
+		t.Fatal("no history_cleared marker")
+	}
+	rs.stopAll()
+
+	// Restart: the task is still there (from the snapshot), the sequence continues.
+	rs2 := newRuntimes(ctx, runtimeDeps{store: store, model: "haiku", httpLog: log.New(io.Discard, "", 0)})
+	defer rs2.stopAll()
+	rt2, err := rs2.start(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tasks := rt2.board.List(); len(tasks) != 1 || tasks[0].Title != "keep me" {
+		t.Fatalf("tasks after clear + restart = %+v", tasks)
+	}
+	if r := rt2.jrnl.Append(journal.KindSystem, "t", nil); r.Seq <= head+1 {
+		t.Fatalf("seq reused after restart: %d", r.Seq)
+	}
+}

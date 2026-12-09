@@ -148,6 +148,7 @@ func TestRolesGateRoutes(t *testing.T) {
 		{"operator can't archive", op, "POST", operator.PathProjects + "/web/archive", nil, 403},
 		{"operator can't rotate the enroll token", op, "POST", operator.PathToken, nil, 403},
 		{"admin lists operators", admin, "GET", operator.PathOperators, nil, 200},
+		{"operator can't clear history", op, "POST", operator.PathProjects + "/api/history/clear", map[string]string{"keep": ""}, 403},
 	} {
 		if code, b := h.do(tc.c, tc.method, "api", tc.path, tc.body); code != tc.want {
 			t.Errorf("%s: %d, want %d (%s)", tc.who, code, tc.want, strings.TrimSpace(string(b)))

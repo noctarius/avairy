@@ -49,7 +49,12 @@ func PruneSegments(dir string, r Retention, upTo uint64) (uint64, error) {
 	// ListSegments returns sealed segments oldest first.
 	var pruned uint64
 	cutoff := time.Now().Add(-r.MaxAge)
-	for _, s := range olds {
+	for i, s := range olds {
+		if i == len(olds)-1 {
+			// Keep the newest sealed segment: with an empty hot file it's what holds the head seq on
+			// disk, and without it a restart would hand out seqs again from an older one.
+			break
+		}
 		tooOld := r.MaxAge > 0 && s.mod.Before(cutoff)
 		tooBig := r.MaxBytes > 0 && total > r.MaxBytes
 		if !tooOld && !tooBig {

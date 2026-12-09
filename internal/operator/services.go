@@ -83,6 +83,9 @@ type Services struct {
 	DetachAgent func(agentID, projectID string) error
 	// Nodes lists the nodes core knows (nil when nodes can't connect).
 	Nodes func() []NodeItem
+	// History / ClearProjectHistory read and clear a project's journal history (nil → unsupported).
+	History             func(id string) (journal.Stats, error)
+	ClearProjectHistory func(id, keep, by string) (ClearResult, error)
 }
 
 // NodeList is Nodes with each node's projects narrowed to those the principal can see.
