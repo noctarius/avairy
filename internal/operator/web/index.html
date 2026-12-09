@@ -722,6 +722,73 @@
         font-weight: 700;
         padding: 1px 6px;
       }
+      /* project tabs in the header: one per active project, plus "+" to create one */
+      .ptabs {
+        display: flex;
+        align-items: stretch;
+        gap: 2px;
+        height: 100%;
+        margin-left: 12px;
+        overflow-x: auto;
+      }
+      .ptab {
+        display: inline-flex;
+        align-items: center;
+        padding: 0 12px;
+        font-size: 12.5px;
+        color: var(--muted);
+        background: none;
+        border: none;
+        border-bottom: 2px solid transparent;
+        border-radius: 0;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .ptab:hover {
+        color: var(--ink);
+      }
+      .ptab.on {
+        color: var(--ink);
+        border-bottom-color: var(--accent);
+        font-weight: 600;
+      }
+      .ptab.add {
+        font-size: 15px;
+      }
+      .pform label {
+        display: block;
+        margin: 10px 0 4px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .pform input,
+      .pform select {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 7px 8px;
+        border-radius: 8px;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        color: var(--ink);
+        font-size: 13px;
+      }
+      .pform .hint {
+        margin-top: 4px;
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      .pform .err {
+        margin-top: 10px;
+        color: var(--err);
+        font-size: 12.5px;
+        white-space: pre-wrap;
+      }
+      .pform .row {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 14px;
+      }
     </style>
   </head>
   <body>
@@ -729,7 +796,7 @@
       <header>
         <span class="brand">avairy</span>
         <span class="sub">operator console</span>
-        <select id="projectSel" title="project this console shows" style="display: none"></select>
+        <nav class="ptabs" id="projectTabs" title="projects this core runs"></nav>
         <span class="spacer"></span>
         <span class="pill" id="cost">$0.00</span>
         <span class="pill tok" id="token" title="click to copy enroll token" style="display: none"></span>
@@ -796,6 +863,37 @@
       </div>
     </div>
 
+    <div id="projModal" class="modal" onclick="if (event.target === this) closeNewProject();">
+      <div class="modal-box" style="width: min(460px, 92vw)">
+        <div class="modal-head">
+          <span>new project</span>
+          <button type="button" onclick="closeNewProject()">✕</button>
+        </div>
+        <form class="modal-body pform" id="projForm">
+          <label for="pId">id</label>
+          <input id="pId" required pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="e.g. web" autocomplete="off" />
+          <div class="hint">lowercase letters, digits and dashes; can't be changed later</div>
+          <label for="pSrc">source</label>
+          <select id="pSrc">
+            <option value="path">existing repo (absolute path on core)</option>
+            <option value="clone">clone a git URL into the workspace</option>
+            <option value="init">new empty repo in the workspace</option>
+          </select>
+          <div id="pArgWrap">
+            <label for="pArg" id="pArgLabel">path</label>
+            <input id="pArg" autocomplete="off" />
+          </div>
+          <label for="pName">name (optional)</label>
+          <input id="pName" autocomplete="off" />
+          <div class="err" id="pErr"></div>
+          <div class="row">
+            <button type="button" class="stop" onclick="closeNewProject()">Cancel</button>
+            <button type="submit" class="send" id="pCreate">Create</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <script>
       const params = new URLSearchParams(location.search);
       const token = params.get("token") || "";
@@ -811,39 +909,6 @@
         ...(project ? { "X-Avairy-Project": project } : {}),
       };
 
-      // Fill the project picker from core's registry (active projects only); hidden when core has
-      // a single project or doesn't manage projects.
-      async function loadProjects() {
-        try {
-          const r = await fetch("/operator/projects", { headers: hdr });
-          if (!r.ok) return;
-          const list = (await r.json()).filter((p) => !p.archived);
-          const sel = document.getElementById("projectSel");
-          if (list.length < 2 && !project) return;
-          sel.innerHTML = "";
-          if (!project) {
-            const o = document.createElement("option");
-            o.value = "";
-            o.textContent = "primary project";
-            sel.appendChild(o);
-          }
-          for (const p of list) {
-            const o = document.createElement("option");
-            o.value = p.id;
-            o.textContent = p.name && p.name !== p.id ? p.id + " — " + p.name : p.id;
-            sel.appendChild(o);
-          }
-          sel.value = project;
-          sel.style.display = "";
-          sel.onchange = () => {
-            const next = new URLSearchParams(location.search);
-            if (sel.value) next.set("project", sel.value);
-            else next.delete("project");
-            location.search = next.toString();
-          };
-        } catch (e) {}
-      }
-      loadProjects();
 
       const agents = new Map(); // id -> status
       const agentCost = {}; // id -> spend USD (#26)
@@ -854,6 +919,96 @@
       let currentProject = project; // core's answer (names the primary when the URL doesn't)
       let cost = 0;
       const $ = (id) => document.getElementById(id);
+
+      // Project tabs: one per active project core runs (the shown one highlighted), plus "+" to
+      // create a project. Clicking a tab reloads the console onto that project.
+      function switchProject(id) {
+        const next = new URLSearchParams(location.search);
+        next.set("project", id);
+        location.search = next.toString();
+      }
+      async function loadProjects() {
+        const nav = document.getElementById("projectTabs");
+        let list;
+        try {
+          const r = await fetch("/operator/projects", { headers: hdr });
+          if (!r.ok) {
+            nav.style.display = "none"; // core doesn't manage projects
+            return;
+          }
+          list = (await r.json()).filter((p) => !p.archived);
+        } catch (e) {
+          return;
+        }
+        nav.style.display = "";
+        nav.innerHTML = "";
+        for (const p of list) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "ptab" + (p.id === currentProject ? " on" : "");
+          b.textContent = p.name && p.name !== p.id ? p.name : p.id;
+          b.title = p.id + (p.description ? " — " + p.description : "");
+          if (p.id !== currentProject) b.onclick = () => switchProject(p.id);
+          nav.appendChild(b);
+        }
+        const add = document.createElement("button");
+        add.type = "button";
+        add.className = "ptab add";
+        add.textContent = "+";
+        add.title = "new project";
+        add.onclick = openNewProject;
+        nav.appendChild(add);
+      }
+      loadProjects();
+      setInterval(loadProjects, 15000); // pick up projects created or archived elsewhere
+
+      function syncProjectSource() {
+        const src = $("pSrc").value;
+        $("pArgWrap").style.display = src === "init" ? "none" : "";
+        $("pArgLabel").textContent = src === "clone" ? "git URL" : "absolute path";
+        $("pArg").placeholder = src === "clone" ? "git@github.com:org/repo.git" : "/Volumes/git/repo";
+        $("pArg").required = src !== "init";
+      }
+      function openNewProject() {
+        $("projForm").reset();
+        $("pErr").textContent = "";
+        syncProjectSource();
+        $("projModal").style.display = "flex";
+        $("pId").focus();
+      }
+      function closeNewProject() {
+        $("projModal").style.display = "none";
+      }
+      $("pSrc").onchange = syncProjectSource;
+      $("projForm").onsubmit = async (ev) => {
+        ev.preventDefault();
+        const spec = { id: $("pId").value.trim() };
+        const name = $("pName").value.trim();
+        if (name) spec.name = name;
+        const src = $("pSrc").value;
+        const arg = $("pArg").value.trim();
+        if (src === "init") spec.init = true;
+        else if (src === "clone") spec.clone = arg;
+        else spec.path = arg;
+        $("pCreate").disabled = true;
+        $("pErr").textContent = src === "clone" ? "cloning…" : "";
+        try {
+          const r = await fetch("/operator/projects", {
+            method: "POST",
+            headers: { ...hdr, "Content-Type": "application/json" },
+            body: JSON.stringify(spec),
+          });
+          if (!r.ok) {
+            $("pErr").textContent = (await r.text()).trim() || "failed (" + r.status + ")";
+            return;
+          }
+          switchProject(spec.id);
+        } catch (e) {
+          $("pErr").textContent = String(e);
+        } finally {
+          $("pCreate").disabled = false;
+        }
+      };
 
       async function post(path, body) {
         try {
@@ -1812,7 +1967,10 @@
         });
         configs.clear();
         (st.configs || []).forEach((c) => configs.set(c.agent, c));
-        if (st.project) currentProject = st.project;
+        if (st.project && st.project !== currentProject) {
+          currentProject = st.project;
+          loadProjects(); // highlight the primary's tab when the URL didn't name a project
+        }
         for (const k of Object.keys(agentProjects)) delete agentProjects[k];
         Object.assign(agentProjects, st.agentProjects || {});
         renderFleet();
