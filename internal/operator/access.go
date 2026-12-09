@@ -258,6 +258,7 @@ func (s *Server) registerAccessRoutes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("POST "+PathJoin+"{token}/cert", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Connection", "close") // the page's next status poll then starts a new handshake
 		ca, _ := a.state()
 		if ca == nil {
 			http.Error(w, ErrInvitesOff.Error(), http.StatusNotImplemented)

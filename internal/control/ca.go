@@ -273,3 +273,31 @@ func serialNumber() *big.Int {
 	}
 	return n
 }
+
+// clientCertMark tags a session ticket issued on a connection that presented a client cert.
+var clientCertMark = []byte("avairy:client-cert")
+
+// ResumeOnlyWithClientCert stops cfg from resuming TLS sessions that were set up without a client
+// cert. A resumed session skips the server's certificate request, so a browser whose first visit
+// had no cert would keep resuming that cert-less session and never present a cert imported since
+// (an operator invite link waits for exactly that). Sessions that did present a cert resume as usual.
+func ResumeOnlyWithClientCert(cfg *tls.Config) {
+	cfg.WrapSession = func(cs tls.ConnectionState, ss *tls.SessionState) ([]byte, error) {
+		if len(cs.PeerCertificates) > 0 {
+			ss.Extra = append(ss.Extra, clientCertMark)
+		}
+		return cfg.EncryptTicket(cs, ss)
+	}
+	cfg.UnwrapSession = func(identity []byte, cs tls.ConnectionState) (*tls.SessionState, error) {
+		ss, err := cfg.DecryptTicket(identity, cs)
+		if err != nil || ss == nil {
+			return ss, err
+		}
+		for _, e := range ss.Extra {
+			if string(e) == string(clientCertMark) {
+				return ss, nil
+			}
+		}
+		return nil, nil // full handshake: the server asks for a client cert again
+	}
+}

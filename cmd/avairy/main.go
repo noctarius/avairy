@@ -386,6 +386,7 @@ func serveControlAPI(d controlDeps) {
 			ClientAuth:   tls.VerifyClientCertIfGiven,   // verify a node's client cert (mTLS) if presented; the operator API on this listener presents none
 			ClientCAs:    ca.Pool(),
 		}
+		control.ResumeOnlyWithClientCert(ctrlSrv.TLSConfig) // a browser that imports an operator cert gets asked for it
 		serve = func() error {
 			return ctrlSrv.ListenAndServeTLS("", "")
 		}

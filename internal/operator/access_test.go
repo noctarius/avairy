@@ -199,3 +199,77 @@ func journalHas(j journal.Log, event string) bool {
 	}
 	return false
 }
+
+// A browser keeps one TLS session cache: its first visit (no cert yet) must not leave it resuming a
+// cert-less session forever — once it has imported the invite's cert, the next connection presents
+// it and the install page sees it.
+func TestInviteCertSeenAfterCertlessSession(t *testing.T) {
+	dir := t.TempDir()
+	ca, _ := control.EnsureCA(dir)
+	serverCert, _ := ca.ServerTLS([]string{"127.0.0.1"})
+	reg, _ := control.OpenOperatorRegistry(dir)
+	access := operator.NewAccess(reg, nil)
+	j := journal.NewMemory()
+	svc := &operator.Services{Journal: j, Bus: bus.New(j), Approvals: control.NewApprovals(0), Conflicts: control.NewConflicts(), Access: access}
+	ts := httptest.NewUnstartedServer(operator.NewServer(svc, "sekret", true).Handler())
+	ts.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: tls.VerifyClientCertIfGiven, ClientCAs: ca.Pool()}
+	control.ResumeOnlyWithClientCert(ts.TLS)
+	ts.StartTLS()
+	defer ts.Close()
+	access.EnableInvites(ca, ts.URL)
+	token, _, err := reg.Invite("chris", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := ts.URL + operator.PathJoin + token
+
+	// The "browser": one session cache, and a cert store that's empty until the import.
+	var imported *tls.Certificate
+	browser := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		RootCAs:            ca.Pool(),
+		ClientSessionCache: tls.NewLRUClientSessionCache(8),
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			if imported == nil {
+				return &tls.Certificate{}, nil
+			}
+			return imported, nil
+		},
+	}}}
+	installed := func() bool {
+		resp, err := browser.Get(url + "/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var st struct {
+			Installed bool `json:"installed"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&st)
+		return st.Installed
+	}
+	if installed() {
+		t.Fatal("installed before any cert")
+	}
+	_ = installed() // a second cert-less connection: would resume the first session
+	resp, err := browser.Post(url+"/cert", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		P12      string `json:"p12"`
+		Password string `json:"password"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	raw, _ := base64.StdEncoding.DecodeString(out.P12)
+	key, cert, _, err := pkcs12.DecodeChain(raw, out.Password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported = &tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key, Leaf: cert}
+	// The first poll may still ride the connection the download used; it closes it, so the next
+	// poll is a fresh connection, as the install page's polling does.
+	if !installed() && !installed() {
+		t.Fatal("the imported cert wasn't presented: the cert-less TLS session was resumed")
+	}
+}
