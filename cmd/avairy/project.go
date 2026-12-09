@@ -199,9 +199,15 @@ func openCoreProject(store *project.Store, m project.Meta, pr *progress) (*coreP
 		resumeSeq = 0
 	}
 	p.snapSeq.Store(resumeSeq)
+	// Always reach back a full ring's worth (or to the start), however recent the snapshot: the
+	// views ignore what they already hold, and the console backfill needs the live tail filled.
 	readFrom := resumeSeq
-	if head, _ := journal.HeadSeq(p.dir); head > journalRingCapacity && head-journalRingCapacity < readFrom {
-		readFrom = head - journalRingCapacity
+	var floor uint64
+	if head, _ := journal.HeadSeq(p.dir); head > journalRingCapacity {
+		floor = head - journalRingCapacity
+	}
+	if floor < readFrom {
+		readFrom = floor
 	}
 	tail, _ := journal.ReadSegmentsSince(p.dir, readFrom)
 	p.board.Restore(tail) // rebuild the task board from the snapshot tail (§4)
@@ -210,7 +216,7 @@ func openCoreProject(store *project.Store, m project.Meta, pr *progress) (*coreP
 		p.jf.Memory.Restore(decodeRecords(tail)) // seed the live ring from the tail
 	}
 	head, _ := journal.HeadSeq(p.dir)
-	done("%s records, replayed %s since the last snapshot", thousands(int(head)), thousands(len(tail)))
+	done("%s records, loaded the last %s", thousands(int(head)), thousands(len(tail)))
 	return p, nil
 }
 

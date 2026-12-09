@@ -206,6 +206,13 @@ unavailable. Hand a project to another node with `avairy project set api --owner
 use. An existing pre-projects `.avairy/` is adopted automatically on first start — when core ran
 inside a git repo, that repo becomes a single-project workspace.
 
+
+**Bringing history along.** When you register a dir that a core ran in before (`project create <id>
+--path <dir>`, or the "+" tab), its old history in `<dir>/.avairy` — a single-project core's journal,
+board snapshot and hub, or the matching project of an older workspace there — is **copied** into the
+new project (the original stays untouched; the search index is rebuilt). Pass `--no-import` (or untick
+the box in the dialog) to start empty. That old core's CA and join files aren't carried over: its
+nodes join the new core again.
 ## Across machines (secure by default)
 
 The recommended path uses a **self-managed CA and mutual TLS** — every node authenticates with a

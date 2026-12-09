@@ -2,8 +2,11 @@ package project
 
 import (
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // legacyPatterns match the per-project state files a pre-multi-project core kept directly in its
@@ -81,4 +84,119 @@ func (s *Store) AdoptLegacy(id, dir string) (Meta, error) {
 		}
 	}
 	return s.register(m)
+}
+
+// ImportSource is avairy history found in a project dir's own .avairy: either a pre-multi-project
+// core's state (journal, snapshot, hub directly in .avairy — "legacy") or one project of an older
+// workspace there (.avairy/projects/<id> — "workspace").
+type ImportSource struct {
+	Dir  string // the directory the state is copied from
+	Kind string // "legacy" | "workspace"
+}
+
+// FindImport looks for importable history in dir/.avairy for a project being created as id: legacy
+// state first, else that workspace's project <id>, else its only project. nil when there is none.
+func FindImport(dir, id string) *ImportSource {
+	state := filepath.Join(dir, StateDirName)
+	if files, err := legacyFiles(dir); err == nil {
+		for _, f := range files {
+			if importable(filepath.Base(f)) {
+				return &ImportSource{Dir: state, Kind: "legacy"}
+			}
+		}
+	}
+	projects := filepath.Join(state, "projects")
+	if fi, err := os.Stat(filepath.Join(projects, id)); err == nil && fi.IsDir() {
+		return &ImportSource{Dir: filepath.Join(projects, id), Kind: "workspace"}
+	}
+	entries, err := os.ReadDir(projects)
+	if err != nil {
+		return nil
+	}
+	var only string
+	for _, e := range entries {
+		if e.IsDir() && ValidID(e.Name()) {
+			if only != "" {
+				return nil // several projects: none of them is obviously this one
+			}
+			only = e.Name()
+		}
+	}
+	if only == "" {
+		return nil
+	}
+	return &ImportSource{Dir: filepath.Join(projects, only), Kind: "workspace"}
+}
+
+// importable reports whether a state entry is copied on import: everything but the search index
+// (rebuilt from the journal), the old project's registration, leftovers and dotfiles.
+func importable(name string) bool {
+	switch {
+	case name == "project.json", strings.HasPrefix(name, "index.db"), strings.HasPrefix(name, "."),
+		strings.HasSuffix(name, ".tmp"), strings.HasSuffix(name, ".migrated"):
+		return false
+	}
+	return true
+}
+
+// copyState copies an import source into a fresh dir dst: for "legacy" the matching state files,
+// for "workspace" the project's whole state tree (journal segments, snapshot, hub blob store).
+func copyState(src *ImportSource, dst string) error {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return err
+	}
+	if src.Kind == "legacy" {
+		files, err := legacyFiles(filepath.Dir(src.Dir))
+		if err != nil {
+			return err
+		}
+		for _, f := range files {
+			if importable(filepath.Base(f)) {
+				if err := copyFile(f, filepath.Join(dst, filepath.Base(f))); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return filepath.WalkDir(src.Dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src.Dir, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		if !importable(d.Name()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		return copyFile(path, target)
+	})
+}
+
+func copyFile(from, to string) error {
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }

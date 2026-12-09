@@ -63,6 +63,7 @@ func projectCommand() *cli.Command {
 					&cli.StringFlag{Name: "clone", Usage: "git clone this URL into <root>/<id> (with core's own git credentials)"},
 					&cli.StringFlag{Name: "owner", Usage: "no dir on core: this node holds the repo (it joins with --project <id> --own-repos); core keeps only the synced hub"},
 					&cli.StringFlag{Name: "path", Usage: "use this existing dir outside the workspace (on the core machine; relative paths resolve against this shell's dir)"},
+					&cli.BoolFlag{Name: "no-import", Usage: "start empty even if the dir holds history from a core that ran there (its .avairy); by default that history is copied in"},
 				),
 				Action: func(_ context.Context, cmd *cli.Command) error {
 					return withProjectClient(cmd, createProject)
@@ -227,11 +228,16 @@ func createProject(cmd *cli.Command, c projectAPI) error {
 	m, err := c.CreateProject(context.Background(), project.Spec{
 		ID: id, Name: cmd.String("name"), Description: cmd.String("description"),
 		Init: cmd.Bool("init"), Clone: cmd.String("clone"), Path: path, Owner: cmd.String("owner"),
+		NoImport: cmd.Bool("no-import"),
 	})
 	if err != nil {
 		return err
 	}
 	fmt.Printf("created project %s\n", m.ID)
+	if m.ImportedFrom != "" {
+		fmt.Printf("imported its history from %s (copied; the original is untouched)\n", m.ImportedFrom)
+		fmt.Println("nodes that joined the core which ran there need to join this core again (`avairy core add-node`)")
+	}
 	return nil
 }
 

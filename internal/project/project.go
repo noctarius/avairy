@@ -92,6 +92,9 @@ type Meta struct {
 	// the canonical hub, and git (history, commits, bundles) runs on the owner's synced dir.
 	Owner      string     `json:"owner,omitempty"`
 	Created    time.Time  `json:"created"`
+	// ImportedFrom is where the project's history was copied from when it was created (an older
+	// core's state in its dir), "" when it started empty.
+	ImportedFrom string `json:"importedFrom,omitempty"`
 	Archived   bool       `json:"archived,omitempty"`
 	ArchivedAt *time.Time `json:"archived_at,omitempty"`
 }
@@ -114,6 +117,9 @@ type Spec struct {
 	Clone       string `json:"clone,omitempty"` // git clone this URL into <root>/<id>
 	Path        string `json:"path,omitempty"`  // adopt this existing absolute dir outside the workspace
 	Owner       string `json:"owner,omitempty"` // no dir on core: node Owner holds the repo
+	// NoImport skips importing avairy history found in the project dir's own .avairy (from a core
+	// that ran there before); by default it's copied into the new project (see FindImport).
+	NoImport bool `json:"noImport,omitempty"`
 }
 
 // Store is the on-disk project registry of one workspace. It is safe for concurrent use.
@@ -290,9 +296,43 @@ func (s *Store) Create(ctx context.Context, spec Spec) (Meta, error) {
 		}
 	}
 
+	// History left in the dir by a core that ran there before is copied in (never merged: this is a
+	// new project). It's staged next to the state dir and renamed into place, so a failed or
+	// interrupted copy leaves no half-imported project behind.
+	if !spec.NoImport && !spec.Init && spec.Clone == "" && dir != s.root {
+		if src := FindImport(dir, m.ID); src != nil {
+			if err := s.importState(m.ID, src); err != nil {
+				return Meta{}, fmt.Errorf("import history from %s: %w", src.Dir, err)
+			}
+			m.ImportedFrom = src.Dir
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.register(m)
+}
+
+// importState copies src into project id's (not yet existing) state dir.
+func (s *Store) importState(id string, src *ImportSource) error {
+	final := s.StateDir(id)
+	if entries, err := os.ReadDir(final); err == nil && len(entries) > 0 {
+		return fmt.Errorf("%s already holds state", final)
+	}
+	_ = os.Remove(final) // an empty leftover
+	stage, err := os.MkdirTemp(s.state, ".import-"+id+"-")
+	if err != nil {
+		return err
+	}
+	if err := copyState(src, stage); err != nil {
+		os.RemoveAll(stage)
+		return err
+	}
+	if err := os.Rename(stage, final); err != nil {
+		os.RemoveAll(stage)
+		return err
+	}
+	return os.Chmod(final, 0o700)
 }
 
 // reserve claims id and dir for a project being created: the id must be free and the dir must not

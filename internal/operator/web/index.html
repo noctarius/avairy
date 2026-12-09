@@ -914,6 +914,17 @@
         color: var(--ink);
         font-size: 13px;
       }
+      .pform label.pcheck {
+        display: flex;
+        gap: 8px;
+        align-items: flex-start;
+        color: var(--ink);
+        margin-top: 12px;
+      }
+      .pform label.pcheck input {
+        width: auto;
+        margin-top: 3px;
+      }
       .pform .hint {
         margin-top: 4px;
         font-size: 11.5px;
@@ -1029,6 +1040,10 @@
           </div>
           <label for="pName">name (optional)</label>
           <input id="pName" autocomplete="off" />
+          <label class="pcheck" id="pImportWrap"
+            ><input type="checkbox" id="pImport" checked /> import avairy history found in the directory (from a core
+            that ran there)</label
+          >
           <div class="err" id="pErr"></div>
           <div class="row">
             <button type="button" class="stop pclose" onclick="closeNewProject()">Cancel</button>
@@ -1187,6 +1202,7 @@
         $("pArgLabel").textContent = src === "clone" ? "git URL" : "absolute path";
         $("pArg").placeholder = src === "clone" ? "git@github.com:org/repo.git" : "/Volumes/git/repo";
         $("pArg").required = src !== "init";
+        $("pImportWrap").style.display = src === "path" ? "" : "none";
       }
       function setCreating(on) {
         creating = on;
@@ -1220,6 +1236,7 @@
         if (src === "init") spec.init = true;
         else if (src === "clone") spec.clone = arg;
         else spec.path = arg;
+        if (src === "path" && !$("pImport").checked) spec.noImport = true;
         setCreating(true);
         $("pErr").textContent = src === "clone" ? "cloning…" : "";
         try {
