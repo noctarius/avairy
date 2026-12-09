@@ -177,3 +177,44 @@ func TestOwnedProjectRuntime(t *testing.T) {
 		t.Fatal("an owned project got a dir on core")
 	}
 }
+
+// The browser console page is served for an archived (stopped) project too, so its project tabs can
+// still switch to a running one; the project's API stays 404.
+func TestConsolePageForStoppedProject(t *testing.T) {
+	root := t.TempDir()
+	store, err := project.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, id := range []string{"api", "web"} {
+		if err := os.Mkdir(filepath.Join(root, id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Create(ctx, project.Spec{ID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rs := newRuntimes(ctx, runtimeDeps{store: store, model: "haiku", web: true, httpLog: log.New(io.Discard, "", 0)})
+	defer rs.stopAll()
+	api, _ := store.Get("api")
+	if _, err := rs.start(api); err != nil {
+		t.Fatal(err)
+	}
+	rs.startAll()
+	if _, err := rs.get("web").svc.ArchiveProject("web"); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(rs.operatorHandler())
+	defer srv.Close()
+	for path, want := range map[string]int{operator.PathUI + "?project=web": 200, operator.PathState + "?project=web": 404} {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("GET %s: status %d, want %d", path, resp.StatusCode, want)
+		}
+	}
+}

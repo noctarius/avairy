@@ -755,6 +755,16 @@
       .ptab.add {
         font-size: 15px;
       }
+      .pdialog {
+        padding: 0;
+        border: none;
+        background: transparent;
+        color: var(--ink);
+        overflow: visible;
+      }
+      .pdialog::backdrop {
+        background: rgba(0, 0, 0, 0.55);
+      }
       .pform label {
         display: block;
         margin: 10px 0 4px;
@@ -863,11 +873,11 @@
       </div>
     </div>
 
-    <div id="projModal" class="modal" onclick="if (event.target === this) closeNewProject();">
+    <dialog id="projModal" class="pdialog" onclick="if (event.target === this) closeNewProject();">
       <div class="modal-box" style="width: min(460px, 92vw)">
         <div class="modal-head">
           <span>new project</span>
-          <button type="button" onclick="closeNewProject()">✕</button>
+          <button type="button" class="pclose" onclick="closeNewProject()">✕</button>
         </div>
         <form class="modal-body pform" id="projForm">
           <label for="pId">id</label>
@@ -887,12 +897,12 @@
           <input id="pName" autocomplete="off" />
           <div class="err" id="pErr"></div>
           <div class="row">
-            <button type="button" class="stop" onclick="closeNewProject()">Cancel</button>
+            <button type="button" class="stop pclose" onclick="closeNewProject()">Cancel</button>
             <button type="submit" class="send" id="pCreate">Create</button>
           </div>
         </form>
       </div>
-    </div>
+    </dialog>
 
     <script>
       const params = new URLSearchParams(location.search);
@@ -908,7 +918,9 @@
         ...(token ? { Authorization: "Bearer " + token } : {}),
         ...(project ? { "X-Avairy-Project": project } : {}),
       };
-
+      // The project registry is workspace-wide: fetch it without the project header, so it still
+      // answers when the project this console shows has been archived (core 404s stopped projects).
+      const authHdr = token ? { Authorization: "Bearer " + token } : {};
 
       const agents = new Map(); // id -> status
       const agentCost = {}; // id -> spend USD (#26)
@@ -927,41 +939,56 @@
         next.set("project", id);
         location.search = next.toString();
       }
+      let tabsKey = ""; // what the tabs were last built from: skip rebuilds (keeps keyboard focus)
       async function loadProjects() {
         const nav = document.getElementById("projectTabs");
         let list;
         try {
-          const r = await fetch("/operator/projects", { headers: hdr });
+          const r = await fetch("/operator/projects", { headers: authHdr });
           if (!r.ok) {
             nav.style.display = "none"; // core doesn't manage projects
+            tabsKey = "";
             return;
           }
           list = (await r.json()).filter((p) => !p.archived);
         } catch (e) {
           return;
         }
+        const key = JSON.stringify([currentProject, list.map((p) => [p.id, p.name || "", p.description || ""])]);
+        if (key === tabsKey) return;
+        tabsKey = key;
+        const focused = nav.contains(document.activeElement) ? document.activeElement.dataset.id : null;
         nav.style.display = "";
         nav.innerHTML = "";
-        for (const p of list) {
+        const tab = (id, label, title, onclick, cls) => {
           const b = document.createElement("button");
           b.type = "button";
-          b.className = "ptab" + (p.id === currentProject ? " on" : "");
-          b.textContent = p.name && p.name !== p.id ? p.name : p.id;
-          b.title = p.id + (p.description ? " — " + p.description : "");
-          if (p.id !== currentProject) b.onclick = () => switchProject(p.id);
+          b.className = cls;
+          b.dataset.id = id;
+          b.textContent = label;
+          b.title = title;
+          if (onclick) b.onclick = onclick;
           nav.appendChild(b);
+          if (id === focused) b.focus();
+        };
+        for (const p of list) {
+          const on = p.id === currentProject;
+          tab(
+            p.id,
+            p.name && p.name !== p.id ? p.name : p.id,
+            p.id + (p.description ? " — " + p.description : ""),
+            on ? null : () => switchProject(p.id),
+            "ptab" + (on ? " on" : ""),
+          );
         }
-        const add = document.createElement("button");
-        add.type = "button";
-        add.className = "ptab add";
-        add.textContent = "+";
-        add.title = "new project";
-        add.onclick = openNewProject;
-        nav.appendChild(add);
+        tab("+", "+", "new project", openNewProject, "ptab add");
       }
       loadProjects();
       setInterval(loadProjects, 15000); // pick up projects created or archived elsewhere
 
+      // New-project dialog. While a create is in flight (a clone can take a while) the dialog can't
+      // be closed, so a late reply can't redirect away from a form the user reopened meanwhile.
+      let creating = false;
       function syncProjectSource() {
         const src = $("pSrc").value;
         $("pArgWrap").style.display = src === "init" ? "none" : "";
@@ -969,19 +996,30 @@
         $("pArg").placeholder = src === "clone" ? "git@github.com:org/repo.git" : "/Volumes/git/repo";
         $("pArg").required = src !== "init";
       }
+      function setCreating(on) {
+        creating = on;
+        $("pCreate").disabled = on;
+        document.querySelectorAll("#projModal .pclose").forEach((b) => {
+          b.disabled = on;
+        });
+      }
       function openNewProject() {
         $("projForm").reset();
         $("pErr").textContent = "";
         syncProjectSource();
-        $("projModal").style.display = "flex";
+        $("projModal").showModal();
         $("pId").focus();
       }
       function closeNewProject() {
-        $("projModal").style.display = "none";
+        if (!creating) $("projModal").close();
       }
+      $("projModal").addEventListener("cancel", (ev) => {
+        if (creating) ev.preventDefault(); // Escape
+      });
       $("pSrc").onchange = syncProjectSource;
       $("projForm").onsubmit = async (ev) => {
         ev.preventDefault();
+        if (creating) return;
         const spec = { id: $("pId").value.trim() };
         const name = $("pName").value.trim();
         if (name) spec.name = name;
@@ -990,12 +1028,12 @@
         if (src === "init") spec.init = true;
         else if (src === "clone") spec.clone = arg;
         else spec.path = arg;
-        $("pCreate").disabled = true;
+        setCreating(true);
         $("pErr").textContent = src === "clone" ? "cloning…" : "";
         try {
           const r = await fetch("/operator/projects", {
             method: "POST",
-            headers: { ...hdr, "Content-Type": "application/json" },
+            headers: { ...authHdr, "Content-Type": "application/json" },
             body: JSON.stringify(spec),
           });
           if (!r.ok) {
@@ -1006,7 +1044,7 @@
         } catch (e) {
           $("pErr").textContent = String(e);
         } finally {
-          $("pCreate").disabled = false;
+          setCreating(false);
         }
       };
 

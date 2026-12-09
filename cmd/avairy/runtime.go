@@ -618,6 +618,11 @@ func (rs *runtimes) operatorHandler() http.Handler {
 			id = r.URL.Query().Get("project")
 		}
 		rt := rs.get(id)
+		if rt == nil && strings.HasPrefix(r.URL.Path, operator.PathUI) {
+			// The console page and its assets are static: serve them for a stopped project too, so its
+			// project tabs (fetched project-less) still offer a way over to a running one.
+			rt = rs.get("")
+		}
 		if rt == nil {
 			http.Error(w, "unknown or stopped project "+id, http.StatusNotFound)
 			return
