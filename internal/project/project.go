@@ -90,13 +90,13 @@ type Meta struct {
 	Path string `json:"path,omitempty"`
 	// Owner, when set, is the node holding the project's repo: core keeps no project dir, only
 	// the canonical hub, and git (history, commits, bundles) runs on the owner's synced dir.
-	Owner      string     `json:"owner,omitempty"`
-	Created    time.Time  `json:"created"`
+	Owner   string    `json:"owner,omitempty"`
+	Created time.Time `json:"created"`
 	// ImportedFrom is where the project's history was copied from when it was created (an older
 	// core's state in its dir), "" when it started empty.
-	ImportedFrom string `json:"importedFrom,omitempty"`
-	Archived   bool       `json:"archived,omitempty"`
-	ArchivedAt *time.Time `json:"archived_at,omitempty"`
+	ImportedFrom string     `json:"importedFrom,omitempty"`
+	Archived     bool       `json:"archived,omitempty"`
+	ArchivedAt   *time.Time `json:"archived_at,omitempty"`
 }
 
 // DisplayName is the name to show for the project: its Name, else its id.
