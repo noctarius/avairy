@@ -728,8 +728,131 @@
       body.no-approve #approvals .acts,
       body.no-resolve #conflicts .acts,
       body.no-configure .gear,
-      body.no-create .ptab.add {
+      body.no-create .ptab.add,
+      body.no-manage.no-attach .ptab .pgear,
+      body.no-operators #opsBtn {
         display: none !important;
+      }
+      .ptab .pgear {
+        margin-left: 6px;
+        opacity: 0.55;
+        font-weight: 400;
+      }
+      .ptab .pgear:hover {
+        opacity: 1;
+      }
+      #opsBtn {
+        cursor: pointer;
+        border: none;
+      }
+      #opsBtn:hover {
+        color: var(--ink);
+      }
+      /* settings dialogs (project settings, operators) */
+      .sdlg .modal-box {
+        width: min(760px, 94vw);
+      }
+      .sdlg section {
+        margin-bottom: 18px;
+      }
+      .sdlg h4 {
+        margin: 0 0 8px;
+        font-size: 11px;
+        letter-spacing: 0.6px;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+      .sdlg .hint {
+        margin: 4px 0 0;
+        padding: 0;
+        max-width: none;
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      .sdlg .err {
+        color: var(--err);
+        white-space: pre-wrap;
+        margin: 6px 0;
+      }
+      .sdlg input,
+      .sdlg textarea,
+      .sdlg select {
+        box-sizing: border-box;
+        padding: 6px 8px;
+        border-radius: 8px;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        color: var(--ink);
+        font: inherit;
+      }
+      .sdlg label {
+        display: block;
+        margin: 8px 0 4px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .sdlg .full {
+        width: 100%;
+      }
+      .sdlg .row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+        margin-top: 8px;
+      }
+      .sdlg button.small {
+        padding: 4px 10px;
+        border-radius: 8px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .sdlg button.danger {
+        background: transparent;
+        border-color: var(--err);
+        color: var(--err);
+      }
+      .ptable {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      .ptable th {
+        text-align: left;
+        font-weight: 600;
+        color: var(--muted);
+        font-size: 11.5px;
+        padding: 4px 6px;
+        border-bottom: 1px solid var(--line);
+      }
+      .ptable td {
+        padding: 5px 6px;
+        border-bottom: 1px solid var(--line);
+        vertical-align: middle;
+      }
+      .ptable tr.dim td {
+        color: var(--muted);
+      }
+      .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        background: var(--chip);
+        border-radius: 999px;
+        padding: 1px 8px;
+        margin: 1px 4px 1px 0;
+        font-size: 11.5px;
+      }
+      .chip button {
+        background: none;
+        border: none;
+        color: var(--muted);
+        cursor: pointer;
+        padding: 0;
+        font-size: 11px;
+      }
+      .mono {
+        font-family: ui-monospace, Menlo, monospace;
+        font-size: 11.5px;
       }
       /* project tabs in the header: one per active project, plus "+" to create one */
       .ptabs {
@@ -810,13 +933,14 @@
       }
     </style>
   </head>
-  <body>
+  <body class="no-operators no-manage no-attach">
     <div class="app">
       <header>
         <span class="brand">avairy</span>
         <span class="sub">operator console</span>
         <nav class="ptabs" id="projectTabs" title="projects this core runs"></nav>
         <span class="spacer"></span>
+        <button class="pill" id="opsBtn" type="button" title="operators: users, roles, certificates, invites">operators</button>
         <span class="pill" id="me" style="display: none"></span>
         <span class="pill" id="cost">$0.00</span>
         <span class="pill tok" id="token" title="click to copy enroll token" style="display: none"></span>
@@ -914,6 +1038,26 @@
       </div>
     </dialog>
 
+    <dialog id="setDlg" class="pdialog sdlg" onclick="if (event.target === this) this.close();">
+      <div class="modal-box">
+        <div class="modal-head">
+          <span id="setTitle">project settings</span>
+          <button type="button" onclick="document.getElementById('setDlg').close()">✕</button>
+        </div>
+        <div class="modal-body" id="setBody"></div>
+      </div>
+    </dialog>
+
+    <dialog id="opsDlg" class="pdialog sdlg" onclick="if (event.target === this) this.close();">
+      <div class="modal-box">
+        <div class="modal-head">
+          <span>operators</span>
+          <button type="button" onclick="document.getElementById('opsDlg').close()">✕</button>
+        </div>
+        <div class="modal-body" id="opsBody"></div>
+      </div>
+    </dialog>
+
     <script>
       const params = new URLSearchParams(location.search);
       const token = params.get("token") || "";
@@ -940,6 +1084,8 @@
       const agentProjects = {}; // node agent id -> every project it works in
       let currentProject = project; // core's answer (names the primary when the URL doesn't)
       let myName = ""; // who this console acts as (state.me.name)
+      let myPerms = new Set(); // what it may do in this project (state.me.perms)
+      let deepLinked = false; // the #settings / #operators deep link was handled
       // byWho prefixes a system line with the operator who did it, unless it was this console.
       const byWho = (by) => (by && by !== myName ? by + " " : "");
       // applyMe hides the controls this console's permissions don't cover (state.me).
@@ -953,7 +1099,11 @@
           "no-resolve": !has.has("resolve"),
           "no-configure": !has.has("agents.configure"),
           "no-create": !has.has("projects.create"),
+          "no-manage": !has.has("projects.manage"),
+          "no-attach": !has.has("projects.attach"),
+          "no-operators": !has.has("operators.manage"),
         };
+        myPerms = has;
         for (const [k, v] of Object.entries(flags)) document.body.classList.toggle(k, v);
         const pill = $("me");
         pill.style.display = "";
@@ -1011,6 +1161,17 @@
             on ? null : () => switchProject(p.id),
             "ptab" + (on ? " on" : ""),
           );
+          if (on) {
+            const g = document.createElement("span");
+            g.className = "pgear";
+            g.textContent = "⚙";
+            g.title = "project settings";
+            g.onclick = (ev) => {
+              ev.stopPropagation();
+              openProjectSettings(p.id);
+            };
+            nav.lastChild.appendChild(g);
+          }
         }
         tab("+", "+", "new project", openNewProject, "ptab add");
       }
@@ -1078,6 +1239,291 @@
           setCreating(false);
         }
       };
+
+      // ---- admin panels: project settings and operators ----
+      // api calls a workspace/admin route (no project header: these name their project in the path)
+      // and returns the parsed reply, throwing core's error text on failure.
+      async function api(method, path, body) {
+        const r = await fetch(path, {
+          method,
+          headers: { ...authHdr, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        if (!r.ok) throw new Error((await r.text()).trim() || method + " " + path + ": " + r.status);
+        const t = await r.text();
+        return t ? JSON.parse(t) : null;
+      }
+      const el = (tag, props, ...kids) => {
+        const e = document.createElement(tag);
+        Object.assign(e, props || {});
+        for (const k of kids) e.append(k);
+        return e;
+      };
+      const ROLES = ["none", "viewer", "operator", "admin"];
+      const roleSelect = (value, withKeep) => {
+        const sel = el("select");
+        if (withKeep) sel.append(el("option", { value: "", textContent: "(keep / operator)" }));
+        for (const r of ROLES) sel.append(el("option", { value: r, textContent: r }));
+        sel.value = value || "";
+        return sel;
+      };
+      const when = (t) => (t ? new Date(t).toLocaleString() : "–");
+      function errLine() {
+        return el("div", { className: "err" });
+      }
+      async function guard(errEl, fn) {
+        errEl.textContent = "";
+        try {
+          return await fn();
+        } catch (e) {
+          errEl.textContent = e.message;
+        }
+      }
+
+      async function openProjectSettings(id) {
+        const dlg = $("setDlg"),
+          body = $("setBody");
+        $("setTitle").textContent = "project " + id;
+        body.textContent = "loading…";
+        dlg.showModal();
+        await renderProjectSettings(id);
+      }
+      async function renderProjectSettings(id) {
+        const body = $("setBody");
+        const err = errLine();
+        let projects = [],
+          nodes = [];
+        try {
+          projects = (await api("GET", "/operator/projects")) || [];
+          if (myPerms.has("projects.attach")) nodes = (await api("GET", "/operator/nodes")) || [];
+        } catch (e) {
+          body.textContent = e.message;
+          return;
+        }
+        const meta = projects.find((p) => p.id === id) || { id };
+        body.innerHTML = "";
+        body.append(err);
+
+        if (myPerms.has("projects.manage")) {
+          const name = el("input", { className: "full", value: meta.name || "", placeholder: id });
+          const desc = el("textarea", { className: "full", rows: 3, value: meta.description || "", placeholder: "brief handed to the project's agent sessions" });
+          const save = el("button", { className: "send small", textContent: "Save", type: "button" });
+          save.onclick = () =>
+            guard(err, async () => {
+              await api("PATCH", "/operator/projects/" + encodeURIComponent(id), { name: name.value.trim(), description: desc.value.trim() });
+              tabsKey = "";
+              loadProjects();
+              save.textContent = "Saved";
+              setTimeout(() => (save.textContent = "Save"), 1500);
+            });
+          body.append(
+            el("section", {},
+              el("h4", { textContent: "Details" }),
+              el("label", { textContent: "name" }), name,
+              el("label", { textContent: "description" }), desc,
+              el("div", { className: "hint", textContent: meta.owner ? "repo held by node " + meta.owner : meta.path ? "dir: " + meta.path : "dir: <workspace>/" + id }),
+              el("div", { className: "row" }, save),
+            ),
+          );
+        }
+
+        if (myPerms.has("projects.attach")) {
+          const tbl = el("table", { className: "ptable" });
+          tbl.append(el("tr", {}, el("th", { textContent: "" }), el("th", { textContent: "node" }), el("th", { textContent: "agent" }), el("th", { textContent: "status" }), el("th", { textContent: "also works in" })));
+          if (nodes.length === 0) tbl.append(el("tr", {}, el("td", { colSpan: 5, textContent: "no nodes have joined this core" })));
+          for (const n of nodes) {
+            const inIt = (n.projects || []).includes(id);
+            let reason = "";
+            if (!n.multiProject) reason = "joined without --project: it works only in the primary project; restart it with --project to attach it elsewhere";
+            else if ((n.allowProjects || []).length && !n.allowProjects.includes(id)) reason = "its --allow-project list excludes " + id;
+            const cb = el("input", { type: "checkbox", checked: inIt, disabled: !!reason });
+            cb.title = reason || (inIt ? "detach from " + id : "attach to " + id);
+            cb.onchange = () =>
+              guard(err, async () => {
+                try {
+                  await api("POST", "/operator/projects/" + encodeURIComponent(id) + (cb.checked ? "/attach" : "/detach"), { agent: n.id });
+                } catch (e) {
+                  cb.checked = !cb.checked;
+                  throw e;
+                }
+                await renderProjectSettings(id);
+              });
+            const others = (n.projects || []).filter((p) => p !== id);
+            const tr = el("tr", { className: reason ? "dim" : "" },
+              el("td", {}, cb),
+              el("td", { textContent: n.id, title: reason }),
+              el("td", { textContent: [n.family || "proxy", n.os].filter(Boolean).join(" · ") }),
+              el("td", { textContent: n.online ? "online" : "offline · " + when(n.lastSeen) }),
+              el("td", { textContent: others.join(", ") || "–" }),
+            );
+            tbl.append(tr);
+          }
+          body.append(
+            el("section", {},
+              el("h4", { textContent: "Agents" }),
+              tbl,
+              el("div", { className: "hint", textContent: "Attaching starts a session for this project on the node's next heartbeat (lazily, on first work, with --max-active); detaching stops it and keeps its files." }),
+            ),
+          );
+        }
+
+        if (myPerms.has("projects.manage")) {
+          const exp = el("a", { className: "btn", textContent: "Download export (.tar.gz)" });
+          exp.href = "/operator/projects/" + encodeURIComponent(id) + "/export" + (token ? "?token=" + encodeURIComponent(token) : "");
+          exp.style.cssText = "color: var(--accent)";
+          const archive = el("button", { className: "danger small", textContent: "Archive project", type: "button" });
+          archive.onclick = () =>
+            guard(err, async () => {
+              if (!confirm("Archive " + id + "? It stops running (agents detach from it) until you unarchive it.")) return;
+              await api("POST", "/operator/projects/" + encodeURIComponent(id) + "/archive");
+              const next = new URLSearchParams(location.search);
+              next.delete("project");
+              location.search = next.toString(); // back to the primary project
+            });
+          body.append(
+            el("section", {},
+              el("h4", { textContent: "Backup & lifecycle" }),
+              el("div", { className: "row" }, exp, archive),
+              el("div", { className: "hint", textContent: "The export holds the project's journal, board, notes and synced files, plus a git bundle of its repo. The primary project (the one core opened first) can't be archived while core runs." }),
+            ),
+          );
+          const archived = projects.filter((p) => p.archived);
+          if (archived.length) {
+            const tbl = el("table", { className: "ptable" });
+            for (const a of archived) {
+              const un = el("button", { className: "ghost small stop", textContent: "Unarchive", type: "button" });
+              un.onclick = () =>
+                guard(err, async () => {
+                  await api("POST", "/operator/projects/" + encodeURIComponent(a.id) + "/unarchive");
+                  tabsKey = "";
+                  loadProjects();
+                  await renderProjectSettings(id);
+                });
+              const del = el("button", { className: "danger small", textContent: "Delete…", type: "button" });
+              del.onclick = () =>
+                guard(err, async () => {
+                  const typed = prompt("Delete project " + a.id + " permanently? Its journal, board, notes and hub are removed (its dir is kept). Type the id to confirm:");
+                  if (typed !== a.id) return;
+                  await api("DELETE", "/operator/projects/" + encodeURIComponent(a.id));
+                  await renderProjectSettings(id);
+                });
+              tbl.append(el("tr", {}, el("td", { textContent: a.name && a.name !== a.id ? a.id + " — " + a.name : a.id }), el("td", { textContent: "archived " + when(a.archived_at) }), el("td", {}, el("div", { className: "row" }, un, del))));
+            }
+            body.append(el("section", {}, el("h4", { textContent: "Archived projects" }), tbl));
+          }
+        }
+      }
+
+      $("opsBtn").onclick = async () => {
+        $("opsBody").textContent = "loading…";
+        $("opsDlg").showModal();
+        await renderOperators();
+      };
+      async function renderOperators(inviteURL) {
+        const body = $("opsBody");
+        const err = errLine();
+        let list, projects;
+        try {
+          list = await api("GET", "/operator/operators");
+          projects = ((await api("GET", "/operator/projects")) || []).map((p) => p.id);
+        } catch (e) {
+          body.textContent = e.message;
+          return;
+        }
+        const reload = () => renderOperators();
+        body.innerHTML = "";
+        body.append(err);
+
+        // Users and their roles.
+        const users = el("table", { className: "ptable" });
+        users.append(el("tr", {}, el("th", { textContent: "user" }), el("th", { textContent: "default role" }), el("th", { textContent: "per-project roles" })));
+        const names = Object.keys(list.users || {}).sort();
+        if (!names.length) users.append(el("tr", {}, el("td", { colSpan: 3, textContent: "no users yet — invite someone below" })));
+        for (const n of names) {
+          const u = list.users[n];
+          const def = roleSelect(u.role);
+          def.onchange = () => guard(err, async () => {
+            await api("POST", "/operator/operators/role", { name: n, role: def.value });
+            await reload();
+          });
+          const grants = el("div");
+          for (const [p, r] of Object.entries(u.projects || {}).sort()) {
+            const x = el("button", { textContent: "✕", title: "back to the default role in " + p, type: "button" });
+            x.onclick = () => guard(err, async () => {
+              await api("POST", "/operator/operators/grant", { name: n, project: p, role: "" });
+              await reload();
+            });
+            grants.append(el("span", { className: "chip" }, p + " = " + r, x));
+          }
+          const gp = el("select");
+          for (const p of projects) gp.append(el("option", { value: p, textContent: p }));
+          const gr = roleSelect("operator");
+          const add = el("button", { className: "ghost small stop", textContent: "+ grant", type: "button" });
+          add.onclick = () => guard(err, async () => {
+            await api("POST", "/operator/operators/grant", { name: n, project: gp.value, role: gr.value });
+            await reload();
+          });
+          grants.append(el("div", { className: "row" }, gp, gr, add));
+          users.append(el("tr", {}, el("td", { textContent: n }), el("td", {}, def), el("td", {}, grants)));
+        }
+        body.append(el("section", {}, el("h4", { textContent: "Users" }), users,
+          el("div", { className: "hint", textContent: "none: no access · viewer: read-only · operator: message, approve, resolve, commit… · admin: also projects, operators and node enrollment. A per-project role overrides the default there. The operator token (owner) can always do everything." })));
+
+        // Invites.
+        const inv = el("table", { className: "ptable" });
+        inv.append(el("tr", {}, el("th", { textContent: "invite" }), el("th", { textContent: "for" }), el("th", { textContent: "state" }), el("th", { textContent: "expires" }), el("th")));
+        for (const i of list.invites || []) {
+          const td = el("td");
+          if (i.state === "open") {
+            const rv = el("button", { className: "danger small", textContent: "Revoke", type: "button" });
+            rv.onclick = () => guard(err, async () => {
+              await api("POST", "/operator/operators/revoke", { target: i.id });
+              await reload();
+            });
+            td.append(rv);
+          }
+          inv.append(el("tr", { className: i.state === "open" ? "" : "dim" }, el("td", { className: "mono", textContent: i.id }), el("td", { textContent: i.name + (i.role ? " (" + i.role + ")" : "") }), el("td", { textContent: i.state }), el("td", { textContent: when(i.expires) }), td));
+        }
+        const iname = el("input", { placeholder: "name, e.g. alice-laptop" });
+        const irole = roleSelect("", true);
+        const iexp = el("select");
+        for (const [v, t] of [["1h", "1 hour"], ["24h", "24 hours"], ["168h", "7 days"]]) iexp.append(el("option", { value: v, textContent: t }));
+        iexp.value = "24h";
+        const icreate = el("button", { className: "send small", textContent: "Create invite link", type: "button" });
+        const out = el("div");
+        if (inviteURL) {
+          const link = el("input", { className: "full mono", value: inviteURL, readOnly: true });
+          const copy = el("button", { className: "ghost small stop", textContent: "Copy", type: "button" });
+          copy.onclick = () => navigator.clipboard.writeText(inviteURL).then(() => (copy.textContent = "Copied"));
+          out.append(el("div", { className: "row" }, link, copy), el("div", { className: "hint", textContent: "Send this link; it works once — until its certificate is first used — or until it expires." }));
+        }
+        icreate.onclick = () => guard(err, async () => {
+          if (!iname.value.trim()) throw new Error("give the invite a name");
+          const res = await api("POST", "/operator/invites", { name: iname.value.trim(), role: irole.value, expires: iexp.value });
+          await renderOperators(res.url);
+        });
+        body.append(el("section", {}, el("h4", { textContent: "Invites" }), inv, el("div", { className: "row" }, iname, irole, iexp, icreate), out));
+
+        // Certificates.
+        const certs = el("table", { className: "ptable" });
+        certs.append(el("tr", {}, el("th", { textContent: "user" }), el("th", { textContent: "serial" }), el("th", { textContent: "state" }), el("th", { textContent: "last seen" }), el("th", { textContent: "expires" }), el("th")));
+        for (const c of list.certs || []) {
+          const expired = new Date(c.expires) < new Date(list.now);
+          const state = c.revoked ? "revoked" : expired ? "expired" : "valid";
+          const td = el("td");
+          if (state === "valid") {
+            const rv = el("button", { className: "danger small", textContent: "Revoke", type: "button" });
+            rv.onclick = () => guard(err, async () => {
+              if (!confirm("Revoke " + c.name + "'s certificate " + c.serial + "? That browser or TUI loses access.")) return;
+              await api("POST", "/operator/operators/revoke", { target: c.serial });
+              await reload();
+            });
+            td.append(rv);
+          }
+          certs.append(el("tr", { className: state === "valid" ? "" : "dim" }, el("td", { textContent: c.name }), el("td", { className: "mono", textContent: c.serial.slice(0, 12) + "…", title: c.serial + " · " + c.source }), el("td", { textContent: state }), el("td", { textContent: when(c.lastSeen) }), el("td", { textContent: when(c.expires) }), td));
+        }
+        body.append(el("section", {}, el("h4", { textContent: "Certificates" }), certs));
+      }
 
       async function post(path, body) {
         try {
@@ -2047,6 +2493,12 @@
         configs.clear();
         (st.configs || []).forEach((c) => configs.set(c.agent, c));
         applyMe(st.me);
+        // Deep links: #settings opens this project's settings, #operators the operators panel.
+        if (!deepLinked && st.me) {
+          deepLinked = true;
+          if (location.hash === "#settings" && (myPerms.has("projects.manage") || myPerms.has("projects.attach"))) openProjectSettings(st.project || currentProject);
+          if (location.hash === "#operators" && myPerms.has("operators.manage")) $("opsBtn").onclick();
+        }
         if (st.project && st.project !== currentProject) {
           currentProject = st.project;
           loadProjects(); // highlight the primary's tab when the URL didn't name a project

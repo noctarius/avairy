@@ -304,6 +304,7 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 		svc.DetachAgent = func(agentID, projectID string) error {
 			return rs.controlCore().Detach(agentID, projectID)
 		}
+		svc.Nodes = rs.nodeItems
 	}
 
 	// Snapshot the materialized views (task board + blackboard) with the journal seq they reflect,
@@ -559,6 +560,33 @@ func (rs *runtimes) agentProjects() map[string][]string {
 }
 
 // nodeOnline reports whether a node is enrolled and live (false when nodes can't connect).
+// nodeItems lists the nodes core knows for the consoles. A node that joined without --project
+// works in the primary project only.
+func (rs *runtimes) nodeItems() []operator.NodeItem {
+	core := rs.controlCore()
+	if core == nil {
+		return nil
+	}
+	rs.mu.Lock()
+	primary := rs.primary
+	rs.mu.Unlock()
+	var out []operator.NodeItem
+	for _, n := range core.Nodes() {
+		ps := append([]string(nil), n.Projects...)
+		if len(ps) == 0 && !n.MultiProject {
+			ps = []string{primary}
+		}
+		out = append(out, operator.NodeItem{
+			ID: n.ID, Online: n.Live, Family: n.Caps["family"], OS: n.OS, LastSeen: n.LastSeen,
+			Projects: ps, MultiProject: n.MultiProject, AllowProjects: n.AllowProjects,
+		})
+	}
+	slices.SortFunc(out, func(a, b operator.NodeItem) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
 func (rs *runtimes) nodeOnline(nodeID string) bool {
 	core := rs.controlCore()
 	return core != nil && core.NodeOnline(nodeID)

@@ -7,6 +7,7 @@ package operator
 
 import (
 	"encoding/json"
+	"time"
 
 	"avairy/internal/agent"
 	"avairy/internal/board"
@@ -32,6 +33,7 @@ const (
 	PathCompact     = "/operator/compact"     // POST: compact an agent's context now
 	PathClear       = "/operator/clear"       // POST: discard an agent's session, respawn fresh
 	PathSearch      = "/operator/search"      // GET: full-text search over journal history (?q=&limit=)
+	PathNodes       = "/operator/nodes"       // GET: the nodes core knows, with their projects
 )
 
 // readyEvent is the SSE event name core sends once the journal backfill is fully streamed, so the
@@ -97,6 +99,19 @@ type State struct {
 	AgentProjects map[string][]string `json:"agentProjects,omitempty"`
 	// Me is who this console acts as and what it may do in this project.
 	Me *Me `json:"me,omitempty"`
+}
+
+// NodeItem is one node core knows, for the project settings' agent list.
+type NodeItem struct {
+	ID       string    `json:"id"`
+	Online   bool      `json:"online"`
+	Family   string    `json:"family,omitempty"` // agent family; "" for a proxy-only node
+	OS       string    `json:"os,omitempty"`
+	LastSeen time.Time `json:"lastSeen"`
+	Projects []string  `json:"projects"` // projects it works in (only ones the caller can see)
+	// MultiProject: it joined with --project, so it can be attached to more projects.
+	MultiProject  bool     `json:"multiProject"`
+	AllowProjects []string `json:"allowProjects,omitempty"` // its --allow-project list (empty → any)
 }
 
 // Me is a console's own identity and permissions.

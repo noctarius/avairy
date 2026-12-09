@@ -60,6 +60,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(PathConsult, s.allow(PermConsult, s.handleConsult))
 	mux.HandleFunc(PathClose, s.allow(PermConsult, s.handleClose))
 	mux.HandleFunc(PathSearch, s.allow(PermView, s.handleSearch))
+	mux.HandleFunc("GET "+PathNodes, s.allow(PermView, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, s.as(r).NodeList())
+	}))
 	s.registerProjectRoutes(mux)
 	s.registerAccessRoutes(mux)
 	return mux

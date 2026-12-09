@@ -520,7 +520,11 @@ avairy core operators grant alice api admin      # one project (ungrant to drop 
 ```
 
 Every route checks its permission; consoles hide what you can't use and only list projects you can
-see (approvals from other projects included). Actions are attributed: messages, approvals, conflict
+see (approvals from other projects included). In the web console, admins manage it all without the
+CLI: the **⚙ on the active project tab** edits the project, attaches/detaches nodes (greyed out with
+the reason when a node can't be attached), exports, archives, and unarchives/deletes archived
+projects; the **operators** button manages users' roles, invite links and certificates. Deep links:
+`…/operator/ui#settings`, `…/operator/ui#operators`. Actions are attributed: messages, approvals, conflict
 rulings, commits, consults and project changes record who did them, and other operators' messages
 show their name. A new invite's user defaults to `operator`; whoever creates a project becomes its
 admin. Certificates issued before roles existed keep full access until you set a role.

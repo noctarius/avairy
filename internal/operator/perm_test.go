@@ -60,6 +60,9 @@ func newPermHarness(t *testing.T) *permHarness {
 	for _, id := range []string{"api", "web"} {
 		j := journal.NewMemory()
 		svc := &operator.Services{Journal: j, Bus: bus.New(j), Approvals: h.appr, Conflicts: control.NewConflicts(), Access: access, Project: id, Projects: store,
+			Nodes: func() []operator.NodeItem {
+				return []operator.NodeItem{{ID: "box", Online: true, Projects: []string{"api", "web"}, MultiProject: true}}
+			},
 			Control: func() *operator.ControlState {
 				return &operator.ControlState{Token: "enroll-secret", WebURL: "https://core/operator/ui?token=owner-secret"}
 			}}
@@ -202,6 +205,14 @@ func TestProjectGrants(t *testing.T) {
 	}
 	if h.appr.resolved["1"] != "alice" {
 		t.Fatalf("approval resolved by %q", h.appr.resolved["1"])
+	}
+
+	// The node list only names the projects she can see.
+	code, b := h.do(alice, "GET", "api", operator.PathNodes, nil)
+	var nodes []operator.NodeItem
+	_ = json.Unmarshal(b, &nodes)
+	if code != 200 || len(nodes) != 1 || len(nodes[0].Projects) != 1 || nodes[0].Projects[0] != "api" {
+		t.Fatalf("nodes as alice: %d %+v", code, nodes)
 	}
 
 	// A viewer grant in web lets her look but not act there.

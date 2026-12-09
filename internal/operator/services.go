@@ -81,6 +81,27 @@ type Services struct {
 	// session for it). nil when nodes can't connect (no control API).
 	AttachAgent func(agentID, projectID string) error
 	DetachAgent func(agentID, projectID string) error
+	// Nodes lists the nodes core knows (nil when nodes can't connect).
+	Nodes func() []NodeItem
+}
+
+// NodeList is Nodes with each node's projects narrowed to those the principal can see.
+func (s *Services) NodeList() []NodeItem {
+	if s.Nodes == nil {
+		return []NodeItem{}
+	}
+	out := []NodeItem{}
+	for _, n := range s.Nodes() {
+		var vis []string
+		for _, p := range n.Projects {
+			if s.can(PermView, p) {
+				vis = append(vis, p)
+			}
+		}
+		n.Projects = vis
+		out = append(out, n)
+	}
+	return out
 }
 
 // ApprovalBroker is what the operator surface needs from the gating approvals broker: the pending
