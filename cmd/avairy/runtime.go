@@ -376,7 +376,7 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 
 	// Background services: the facilitator nudges stuck agents and routes @facilitator requests; the
 	// cost monitor enforces budgets.
-	startFacilitator(ctx, b, mcpSrv, bd, jrnl, d.realAgents, d.family, d.model)
+	startFacilitator(ctx, b, mcpSrv, bd, jrnl, d.realAgents, d.family, d.model, rt.approvals, rt.conflicts)
 	rt.cleanups = append(rt.cleanups, startCostMonitor(jrnl, b, d.agentBudget, d.budget))
 	startFacilitatorDispatch(ctx, b, mcpSrv, jrnl, d.realAgents, d.family, d.model)
 

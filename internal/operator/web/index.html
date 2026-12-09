@@ -2301,9 +2301,18 @@
             if (d.thread) rec._sys = `✋ ${actor} claimed the team request ${d.thread} — others stand down`;
             break;
           case "facilitator_dispatch":
-            rec._sys = d.to
-              ? `⇢ facilitator routed to ${d.to} (${d.rule})`
-              : `⇢ facilitator: no agents available to take it`;
+            rec._sys =
+              d.rule === "absent"
+                ? `⇢ facilitator: not routed — @${(d.missing || []).join(", @")} isn't connected`
+                : d.to
+                  ? `⇢ facilitator routed to ${d.to} (${d.rule})`
+                  : `⇢ facilitator: no agents available to take it`;
+            break;
+          case "facilitator_decision":
+            // The facilitator's call on a stuck agent (waits stay silent).
+            if (d.action === "escalate") rec._sys = `⚑ facilitator needs you: ${d.agent} — ${d.reason || d.detail || "stuck"}`;
+            else if (d.action === "handoff") rec._sys = `⚑ facilitator handed ${d.agent}'s problem to ${d.to}: ${d.reason || ""}`;
+            else if (d.action === "hint" || d.action === "unblock") rec._sys = `⚑ facilitator → ${d.agent}: ${d.message || ""}`;
             break;
           case "agent_sleeping":
             if (agents.has(actor)) {

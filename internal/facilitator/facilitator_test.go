@@ -2,6 +2,7 @@ package facilitator
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -16,150 +17,144 @@ var roster = []Agent{
 	{ID: "linbot", Caps: map[string]string{"os": "linux"}},
 }
 
-func TestRuleNudger_CapabilityMatchmaking(t *testing.T) {
-	got := RuleNudger{}.Decide(Trigger{Kind: TriggerBlocked, Agent: "macbot", Detail: "can't reproduce the panic on linux"}, roster)
-	if len(got) != 1 || got[0].Kind != NudgeConsult || got[0].To != "macbot" {
-		t.Fatalf("got %+v", got)
+// blockedDecision runs RuleBrain's first decision on a blocked report.
+func blockedDecision(t *testing.T, agentID, detail string, roster []Agent) Decision {
+	t.Helper()
+	d, err := RuleBrain{}.Decide(context.Background(), Incident{Agent: agentID, Kind: TriggerBlocked, Detail: detail, Roster: roster, Attempt: 1})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(got[0].Body, "linbot") {
-		t.Fatalf("should point at linbot: %q", got[0].Body)
+	return d
+}
+
+func TestRuleBrain_CapabilityMatchmaking(t *testing.T) {
+	d := blockedDecision(t, "macbot", "can't reproduce the panic on linux", roster)
+	if d.Action != ActHandoff || d.To != "linbot" {
+		t.Fatalf("got %+v", d)
 	}
 }
 
 // Matchmaking generalizes beyond OS: it matches the blocker text against any declared cap
 // (arch synonyms, boolean caps by key) and picks the differentiated peer.
-func TestRuleNudger_MatchmakingBeyondOS(t *testing.T) {
+func TestRuleBrain_MatchmakingBeyondOS(t *testing.T) {
 	roster := []Agent{
 		{ID: "x86bot", Caps: map[string]string{"os": "linux", "arch": "amd64"}},
 		{ID: "armbot", Caps: map[string]string{"os": "linux", "arch": "arm64"}},
 		{ID: "gpubot", Caps: map[string]string{"os": "linux", "gpu": "true"}},
 	}
-	// "aarch64" → arch=arm64 (synonym) → armbot, not x86bot.
-	got := RuleNudger{}.Decide(Trigger{Kind: TriggerBlocked, Agent: "x86bot", Detail: "segfault only on aarch64"}, roster)
-	if len(got) != 1 || got[0].Kind != NudgeConsult || got[0].To != "x86bot" || !strings.Contains(got[0].Body, "armbot") {
-		t.Fatalf("aarch64 should point at armbot: %+v", got)
+	if d := blockedDecision(t, "x86bot", "segfault only on aarch64", roster); d.To != "armbot" {
+		t.Fatalf("aarch64 should point at armbot: %+v", d)
 	}
-	// "needs a GPU" → gpu=true matched by key → gpubot.
-	got = RuleNudger{}.Decide(Trigger{Kind: TriggerBlocked, Agent: "armbot", Detail: "needs a GPU to reproduce"}, roster)
-	if len(got) != 1 || got[0].To != "armbot" || !strings.Contains(got[0].Body, "gpubot") {
-		t.Fatalf("GPU blocker should point at gpubot: %+v", got)
+	if d := blockedDecision(t, "armbot", "needs a GPU to reproduce", roster); d.To != "gpubot" {
+		t.Fatalf("GPU blocker should point at gpubot: %+v", d)
 	}
 }
 
 // Regression: an agent naming a peer while coordinating ("Sent macos a scope decision") must not be
-// read as a capability requirement. Here linux (a kernel scheduler bug, nothing darwin-specific) had
-// already handed the decision to macos; the peer's id collides with os=darwin's "macos" synonym, so
-// the old matcher told linux "macos is better positioned (os=darwin) — hand off" — false and redundant.
-func TestRuleNudger_PeerNameIsNotACapabilitySignal(t *testing.T) {
+// read as a capability requirement (the peer's id collides with os=darwin's "macos" synonym).
+func TestRuleBrain_PeerNameIsNotACapabilitySignal(t *testing.T) {
 	roster := []Agent{
 		{ID: "linux", Caps: map[string]string{"os": "linux"}},
 		{ID: "macos", Caps: map[string]string{"os": "darwin"}},
 	}
-	detail := "SMP reap-vs-dispatch race; Panic 2 reproduced. Sent macos a scope decision (A/B/C). Awaiting direction."
-	got := RuleNudger{}.Decide(Trigger{Kind: TriggerBlocked, Agent: "linux", Detail: detail}, roster)
-	for _, n := range got {
-		if strings.Contains(n.Body, "better positioned") || strings.Contains(n.Body, "os=darwin") {
-			t.Fatalf("peer name must not trigger a capability match: %q", n.Body)
-		}
-	}
-	// It falls back to the generic "ask a peer" consult, not a bogus os=darwin handoff.
-	if len(got) != 1 || got[0].Kind != NudgeRemind || got[0].To != "linux" {
-		t.Fatalf("expected a generic consult nudge, got %+v", got)
+	d := blockedDecision(t, "linux", "SMP reap-vs-dispatch race; Panic 2 reproduced. Sent macos a scope decision (A/B/C). Awaiting direction.", roster)
+	if d.Action != ActHint || strings.Contains(d.Message, "os=darwin") {
+		t.Fatalf("expected a plain ask-a-peer hint, got %+v", d)
 	}
 }
 
-func TestRuleNudger_BlockedNoCapablePeerSuggestsConsult(t *testing.T) {
-	// blocker mentions linux but only a darwin peer exists → fall back to "ask a peer".
-	got := RuleNudger{}.Decide(Trigger{Kind: TriggerBlocked, Agent: "linbot", Detail: "stuck on linux build"},
-		[]Agent{{ID: "linbot", Caps: map[string]string{"os": "linux"}}, {ID: "macbot", Caps: map[string]string{"os": "darwin"}}})
-	if len(got) != 1 || got[0].Kind != NudgeRemind || !strings.Contains(got[0].Body, "macbot") {
-		t.Fatalf("got %+v", got)
+func TestRuleBrain_BlockedAloneEscalates(t *testing.T) {
+	if d := blockedDecision(t, "solo", "stuck", []Agent{{ID: "solo"}}); d.Action != ActEscalate {
+		t.Fatalf("expected escalation, got %+v", d)
 	}
 }
 
-func TestRuleNudger_BlockedAloneEscalates(t *testing.T) {
-	got := RuleNudger{}.Decide(Trigger{Kind: TriggerBlocked, Agent: "solo", Detail: "stuck"}, []Agent{{ID: "solo"}})
-	if len(got) != 1 || got[0].Kind != NudgeEscalate {
-		t.Fatalf("expected escalation, got %+v", got)
+// The loop hint quotes the output the agent keeps getting back, instead of generic advice.
+func TestRuleBrain_LoopHintQuotesTheResult(t *testing.T) {
+	d, _ := RuleBrain{}.Decide(context.Background(), Incident{Agent: "linbot", Kind: TriggerLoop, Detail: "Bash: cd /root/test-workspace", Attempt: 1,
+		Steps: []Step{{Tool: "Bash", Input: "cd /root/test-workspace", Result: "bash: cd: /root/test-workspace: No such file or directory"}}})
+	if d.Action != ActHint || !strings.Contains(d.Message, "No such file or directory") {
+		t.Fatalf("got %+v", d)
 	}
 }
 
-func TestRuleNudger_Loop(t *testing.T) {
-	got := RuleNudger{}.Decide(Trigger{Kind: TriggerLoop, Agent: "macbot"}, roster)
-	if len(got) != 1 || got[0].To != "macbot" || !strings.Contains(got[0].Body, "ephemeral") {
-		t.Fatalf("got %+v", got)
-	}
-}
-
-// A blocked report observed from the journal results in a nudge published to the bus.
-func TestObserve_BlockedPublishesNudge(t *testing.T) {
+// A blocked report observed from the journal results in a handoff on the bus.
+func TestObserve_BlockedPublishesHandoff(t *testing.T) {
 	j := journal.NewMemory()
 	b := bus.New(j)
-	f := New(b, RosterFunc(func() []Agent { return roster }), RuleNudger{})
+	f := New(b, RosterFunc(func() []Agent { return roster }), RuleBrain{})
+	f.sync = true
 
-	inbox, _ := b.Subscribe("macbot")
+	inbox, _ := b.Subscribe("linbot")
 	f.Observe(journal.Record{Seq: 1, Kind: journal.KindSystem, Actor: "macbot",
 		Data: map[string]any{"event": "report_status", "status": "blocked", "detail": "can't reproduce on linux"}})
 
 	select {
 	case m := <-inbox:
-		if m.From != "facilitator" || !strings.Contains(m.Body, "linbot") {
-			t.Fatalf("unexpected nudge: %+v", m)
+		if m.From != "facilitator" || !strings.Contains(m.Body, "macbot") || m.NoWake {
+			t.Fatalf("unexpected handoff: %+v", m)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("expected a facilitator nudge on the bus")
+		t.Fatal("expected the facilitator to hand off to linbot")
 	}
 }
 
 // Regression for the incident: an agent that hands a decision to a peer and then reports
-// low_confidence is awaiting a reply, not stuck — the facilitator must not nudge it to consult the
-// peer it just messaged.
+// low_confidence is awaiting a reply, not stuck.
 func TestObserve_AwaitingPeerReplyIsNotNudged(t *testing.T) {
 	var n int
-	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), countNudger{&n})
+	f := countingFacilitator(&n)
 	clock := time.Unix(1000, 0)
 	f.now = func() time.Time {
 		return clock
 	}
-
-	// linbot hands a decision to macbot...
 	f.Observe(journal.Record{Kind: journal.KindMessage, Actor: "linbot",
 		Data: bus.Message{From: "linbot", To: bus.Agent("macbot"), Body: "scope decision A/B/C?"}})
-	// ...then reports low_confidence while awaiting direction.
 	clock = clock.Add(7 * time.Second)
 	f.Observe(journal.Record{Kind: journal.KindSystem, Actor: "linbot",
 		Data: map[string]any{"event": "report_status", "status": "low_confidence", "detail": "awaiting scope decision"}})
 	if n != 0 {
-		t.Fatalf("awaiting a peer reply must not be nudged, got %d nudges", n)
+		t.Fatalf("awaiting a peer reply must not be nudged, got %d decisions", n)
 	}
-
-	// Once the handoff grace elapses with no reply, a still-blocked agent is fair game again.
 	clock = clock.Add(f.handoff)
 	f.Observe(journal.Record{Kind: journal.KindSystem, Actor: "linbot",
 		Data: map[string]any{"event": "report_status", "status": "blocked", "detail": "still stuck, no reply"}})
 	if n != 1 {
-		t.Fatalf("a block past the handoff window should nudge, got %d", n)
+		t.Fatalf("a block past the handoff window should be decided on, got %d", n)
 	}
 }
 
-// countNudger records how many times the facilitator decided to nudge.
-type countNudger struct{ n *int }
+// countBrain counts decisions and answers each with a distinct hint.
+type countBrain struct{ n *int }
 
-func (c countNudger) Decide(t Trigger, _ []Agent) []Nudge {
+func (c countBrain) Decide(_ context.Context, inc Incident) (Decision, error) {
 	*c.n++
-	return []Nudge{{Kind: NudgeRemind, To: t.Agent, Body: "x"}}
+	return Decision{Action: ActHint, Message: fmt.Sprintf("hint %d for %s", *c.n, inc.Agent)}, nil
 }
 
-// A flapping agent that keeps reporting blocked is nudged once, not on every report — until the
-// cooldown elapses (or it reports progress, which clears the cooldown).
-func TestObserve_DebouncesRepeatedBlocked(t *testing.T) {
+// countingFacilitator decides inline on every trigger (no backoff, no attempt limit) — for testing
+// what triggers, independent of the incident policy.
+func countingFacilitator(n *int) *Facilitator {
+	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), countBrain{n})
+	f.sync = true
+	f.backoff = []time.Duration{0}
+	f.maxTries = 1 << 20
+	return f
+}
+
+// The incident policy: a flapping agent is decided on once, then again only after the backoff; after
+// two attempts the third trigger escalates to the operator instead; reporting progress ends the
+// incident, so a later block starts fresh.
+func TestPolicy_BackoffAndEscalation(t *testing.T) {
 	var n int
-	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), countNudger{&n})
+	j := journal.NewMemory()
+	f := New(bus.New(j), RosterFunc(func() []Agent { return roster }), countBrain{&n})
+	f.sync = true
+	f.Journal = j
 	clock := time.Unix(1000, 0)
 	f.now = func() time.Time {
 		return clock
 	}
-
 	blocked := journal.Record{Kind: journal.KindSystem, Actor: "linbot",
 		Data: map[string]any{"event": "report_status", "status": "blocked", "detail": "stuck"}}
 
@@ -167,22 +162,132 @@ func TestObserve_DebouncesRepeatedBlocked(t *testing.T) {
 	f.Observe(blocked)
 	f.Observe(blocked)
 	if n != 1 {
-		t.Fatalf("repeated blocked should nudge once within cooldown, got %d", n)
+		t.Fatalf("repeated blocked within the backoff should be decided once, got %d", n)
 	}
-
-	// After the cooldown, a still-blocked agent is nudged again.
-	clock = clock.Add(f.cooldown + time.Second)
+	clock = clock.Add(5*time.Minute + time.Second)
 	f.Observe(blocked)
 	if n != 2 {
-		t.Fatalf("expected a nudge after cooldown elapsed, got %d", n)
+		t.Fatalf("expected a second decision after the backoff, got %d", n)
 	}
-
-	// Reporting progress clears the cooldown, so the next block nudges immediately.
+	clock = clock.Add(15*time.Minute + time.Second)
+	f.Observe(blocked)
+	if n != 2 || !decided(j, ActEscalate) {
+		t.Fatalf("third attempt should escalate, not ask the brain again (n=%d)", n)
+	}
+	clock = clock.Add(10 * time.Minute) // still triggering, within the quiet window
+	f.Observe(blocked)
+	if n != 2 {
+		t.Fatalf("an escalated incident stays with the operator, got %d", n)
+	}
+	// Progress ends it; a new block is a new incident.
 	f.Observe(journal.Record{Kind: journal.KindSystem, Actor: "linbot",
 		Data: map[string]any{"event": "report_status", "status": "working"}})
 	f.Observe(blocked)
 	if n != 3 {
-		t.Fatalf("progress should clear the cooldown so a new block nudges, got %d", n)
+		t.Fatalf("progress should end the incident so a new block is decided on, got %d", n)
+	}
+}
+
+func decided(j journal.Log, action string) bool {
+	for _, r := range j.Records() {
+		if m, ok := r.Data.(map[string]any); ok && m["event"] == "facilitator_decision" && m["action"] == action {
+			return true
+		}
+	}
+	return false
+}
+
+// scriptBrain answers with a fixed sequence of decisions.
+type scriptBrain struct {
+	ds []Decision
+	i  *int
+}
+
+func (s scriptBrain) Decide(context.Context, Incident) (Decision, error) {
+	d := s.ds[*s.i]
+	*s.i++
+	return d, nil
+}
+
+// The brain can't send the same thing twice, hand off to an agent that isn't there, or interrupt the
+// agent more than once per incident.
+func TestPolicy_NoRepeatsNoGhostsOneInterruption(t *testing.T) {
+	j := journal.NewMemory()
+	b := bus.New(j)
+	var i int
+	f := New(b, RosterFunc(func() []Agent { return roster }), scriptBrain{i: &i, ds: []Decision{
+		{Action: ActHint, Message: "The build fails on a missing header: install libfoo-dev."},
+		{Action: ActHint, Message: "the build fails on a missing header: install   libfoo-dev."}, // rephrased repeat
+		{Action: ActHandoff, To: "ghost", Message: "take it"},
+	}})
+	f.sync = true
+	f.maxTries = 3
+	f.backoff = []time.Duration{0}
+	inbox, _ := b.Subscribe("linbot")
+	blocked := journal.Record{Kind: journal.KindSystem, Actor: "linbot",
+		Data: map[string]any{"event": "report_status", "status": "blocked", "detail": "build fails"}}
+	f.Observe(blocked)
+	f.Observe(blocked)
+	f.Observe(blocked)
+	var got []bus.Message
+	for len(got) < 5 {
+		select {
+		case m := <-inbox:
+			got = append(got, m)
+			continue
+		case <-time.After(100 * time.Millisecond):
+		}
+		break
+	}
+	if len(got) != 1 || got[0].NoWake {
+		t.Fatalf("want exactly one (waking) hint, got %+v", got)
+	}
+}
+
+// The brief carries what the agent actually did and got back, and what was already tried.
+func TestIncidentBrief(t *testing.T) {
+	var brief Incident
+	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), briefBrain{&brief})
+	f.sync = true
+	f.Facts = func(string) []string { return []string{"task: fix the build"} }
+	use := journal.Record{Kind: journal.KindAgentEvent, Actor: "linbot",
+		Data: agent.Event{Type: agent.EventToolUse, Tool: &agent.ToolCall{Name: "Bash", Input: map[string]any{"command": "make"}}}}
+	res := journal.Record{Kind: journal.KindAgentEvent, Actor: "linbot",
+		Data: agent.Event{Type: agent.EventToolResult, Tool: &agent.ToolCall{Name: "Bash", Result: "error: foo.h: No such file"}}}
+	for k := 0; k < 3; k++ {
+		f.Observe(use)
+		f.Observe(res)
+	}
+	if brief.Kind != TriggerLoop || len(brief.Steps) == 0 || !strings.Contains(brief.Steps[0].Result, "foo.h") || len(brief.Facts) != 1 {
+		t.Fatalf("brief = %+v", brief)
+	}
+	p := brief.Prompt()
+	for _, want := range []string{"foo.h: No such file", "task: fix the build", `"action"`} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("prompt lacks %q:\n%s", want, p)
+		}
+	}
+}
+
+type briefBrain struct{ got *Incident }
+
+func (b briefBrain) Decide(_ context.Context, inc Incident) (Decision, error) {
+	*b.got = inc
+	return Decision{Action: ActWait}, nil
+}
+
+func TestParseDecisionAndFallback(t *testing.T) {
+	d, err := ParseDecision("Sure.\n```json\n{\"action\":\"unblock\",\"message\":\"you wait on an approval\",\"reason\":\"pending\"}\n```")
+	if err != nil || d.Action != ActUnblock || d.Message != "you wait on an approval" {
+		t.Fatalf("parse = %+v, %v", d, err)
+	}
+	if _, err := ParseDecision(`{"action":"dance"}`); err == nil {
+		t.Fatal("unknown action accepted")
+	}
+	l := LLMBrain{Ask: func(context.Context, string) (string, error) { return "no json here", nil }, Fallback: RuleBrain{}}
+	d, err = l.Decide(context.Background(), Incident{Agent: "solo", Kind: TriggerBlocked, Detail: "x", Attempt: 1, Roster: []Agent{{ID: "solo"}}})
+	if err != nil || d.Action != ActEscalate {
+		t.Fatalf("fallback = %+v, %v", d, err)
 	}
 }
 
@@ -190,7 +295,7 @@ func TestObserve_DebouncesRepeatedBlocked(t *testing.T) {
 // remote agents used to lose tool args, making every Read look identical.)
 func TestObserve_DifferentFilesAreNotALoop(t *testing.T) {
 	var n int
-	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), countNudger{&n})
+	f := countingFacilitator(&n)
 	for _, path := range []string{"a.go", "b.go", "c.go", "d.go"} {
 		f.Observe(journal.Record{Kind: journal.KindAgentEvent, Actor: "linbot",
 			Data: agent.Event{Type: agent.EventToolUse, Tool: &agent.ToolCall{Name: "Read", Input: map[string]any{"file_path": path}}}})
@@ -206,7 +311,7 @@ func TestObserve_DifferentFilesAreNotALoop(t *testing.T) {
 // approval that nobody answered resets the window: the retry it caused isn't the agent's repetition.
 func TestObserve_UnansweredGateResetsLoopWindow(t *testing.T) {
 	var n int
-	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), countNudger{&n})
+	f := countingFacilitator(&n)
 
 	commit := journal.Record{Kind: journal.KindAgentEvent, Actor: "linbot", Data: agent.Event{
 		Type: agent.EventToolUse,
@@ -239,7 +344,7 @@ func TestObserve_UnansweredGateResetsLoopWindow(t *testing.T) {
 // The commit path journals its own timeout record; it resets the window the same way.
 func TestObserve_CommitTimeoutResetsLoopWindow(t *testing.T) {
 	var n int
-	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), countNudger{&n})
+	f := countingFacilitator(&n)
 	for range 4 {
 		f.Observe(journal.Record{Kind: journal.KindAgentEvent, Actor: "linbot", Data: agent.Event{
 			Type: agent.EventToolUse,
@@ -279,7 +384,7 @@ func TestLoop_DistinctCommitsAreNotALoop(t *testing.T) {
 // nudger; cooldown dedups repeats, so a single detected loop is 1).
 func loopFires(events []agent.Event) int {
 	var n int
-	f := New(bus.New(journal.NewMemory()), RosterFunc(func() []Agent { return roster }), countNudger{&n})
+	f := countingFacilitator(&n)
 	for _, ev := range events {
 		f.Observe(journal.Record{Kind: journal.KindAgentEvent, Actor: "linbot", Data: ev})
 	}
@@ -415,45 +520,11 @@ func TestLoop_CirclingDetection(t *testing.T) {
 }
 
 // On a detected loop, the facilitator runs a fresh look and delivers its answer to the agent.
-func TestObserve_LoopRunsFreshLook(t *testing.T) {
-	j := journal.NewMemory()
-	b := bus.New(j)
-	f := New(b, RosterFunc(func() []Agent { return roster }), RuleNudger{})
-
-	var gotQ string
-	f.FreshLook = func(_ context.Context, q string) (string, error) {
-		gotQ = q
-		return "try a different command", nil
-	}
-	inbox, _ := b.Subscribe("linbot")
-
-	rec := journal.Record{Kind: journal.KindAgentEvent, Actor: "linbot",
-		Data: agent.Event{Type: agent.EventToolUse, Tool: &agent.ToolCall{Name: "Bash", Input: map[string]any{"command": "make"}}}}
-	f.Observe(rec)
-	f.Observe(rec)
-	f.Observe(rec) // 3rd identical → loop
-
-	deadline := time.After(2 * time.Second)
-	for {
-		select {
-		case m := <-inbox:
-			if strings.Contains(m.Body, "fresh look") && strings.Contains(m.Body, "try a different command") {
-				if gotQ == "" {
-					t.Fatal("FreshLook called with empty question")
-				}
-				return // success
-			}
-		case <-deadline:
-			t.Fatal("expected a fresh-look message delivered to the looping agent")
-		}
-	}
-}
-
 // Loop detection fires only after loopN identical consecutive steps.
 func TestObserve_LoopDetection(t *testing.T) {
 	j := journal.NewMemory()
 	b := bus.New(j)
-	f := New(b, RosterFunc(func() []Agent { return roster }), RuleNudger{})
+	f := New(b, RosterFunc(func() []Agent { return roster }), RuleBrain{})
 	inbox, _ := b.Subscribe("linbot")
 
 	rec := journal.Record{Kind: journal.KindAgentEvent, Actor: "linbot",
@@ -468,7 +539,7 @@ func TestObserve_LoopDetection(t *testing.T) {
 	f.Observe(rec) // 3 — loop!
 	select {
 	case m := <-inbox:
-		if !strings.Contains(m.Body, "repeating") {
+		if !strings.Contains(m.Body, "repeated") {
 			t.Fatalf("unexpected: %q", m.Body)
 		}
 	case <-time.After(time.Second):

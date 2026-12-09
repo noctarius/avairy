@@ -22,7 +22,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -586,7 +588,23 @@ func serverTLS(tlsAuto bool, advertise string) (*control.CA, tls.Certificate, []
 
 // startFacilitator wires the journal-watching facilitator that nudges stuck agents (DESIGN.md §5).
 // With a real agent family in play (freshLook), it can run a clean-context fresh look on a loop.
-func startFacilitator(ctx context.Context, b *bus.Bus, mcpSrv *mcp.Server, bd *board.Board, jrnl journal.Log, freshLook bool, family, model string) {
+func startFacilitator(ctx context.Context, b *bus.Bus, mcpSrv *mcp.Server, bd *board.Board, jrnl journal.Log, llm bool, family, model string, approvals *control.Approvals, conflicts *control.Conflicts) {
+	var brain facilitator.Brain = facilitator.RuleBrain{}
+	if llm {
+		// One cheap one-shot per decision; the incident brief carries the memory (what was tried, what
+		// happened since), so no long-lived session drifts or grows.
+		brain = facilitator.LLMBrain{
+			Ask: func(ctx context.Context, prompt string) (string, error) {
+				ws, err := os.MkdirTemp("", "avairy-facilitator-")
+				if err != nil {
+					return "", err
+				}
+				defer os.RemoveAll(ws)
+				return oneShot(ctx, freshLookAdapter(family), facilitatorRole, model, ws, prompt)
+			},
+			Fallback: facilitator.RuleBrain{},
+		}
+	}
 	fac := facilitator.New(b, facilitator.RosterFunc(func() []facilitator.Agent {
 		metas := mcpSrv.AgentList()
 		out := make([]facilitator.Agent, 0, len(metas))
@@ -594,13 +612,53 @@ func startFacilitator(ctx context.Context, b *bus.Bus, mcpSrv *mcp.Server, bd *b
 			out = append(out, facilitator.Agent{ID: m.ID, Caps: m.Caps})
 		}
 		return out
-	}), facilitator.RuleNudger{})
-	if freshLook {
-		fac.FreshLook = makeFreshLook(family, model, bd, mcpSrv.Blackboard())
+	}), brain)
+	fac.Journal = jrnl
+	fac.Facts = func(agentID string) []string {
+		var facts []string
+		for _, t := range bd.List() {
+			if t.Claimant == agentID {
+				facts = append(facts, fmt.Sprintf("it holds task %s %q (%s)", t.ID, t.Title, t.State))
+			}
+		}
+		for _, a := range approvals.Pending() {
+			if a.AgentID == agentID {
+				facts = append(facts, fmt.Sprintf("it is WAITING on an operator approval for %s: %s (pending, unanswered)", a.Kind, a.Summary))
+			}
+		}
+		if n := len(conflicts.Pending()); n > 0 {
+			facts = append(facts, fmt.Sprintf("%d file conflict(s) are waiting for the operator", n))
+		}
+		if len(facts) == 0 {
+			facts = append(facts, "no task claimed, no pending approvals")
+		}
+		return facts
 	}
 	sub, _ := jrnl.Subscribe()
 	go fac.Run(ctx, sub)
 }
+
+// mentionRE matches an @agent mention.
+var mentionRE = regexp.MustCompile(`(?:^|\s)@([a-z0-9][a-z0-9._-]*[a-z0-9])`)
+
+// absentMentions lists the agents a request @mentions that aren't on the roster.
+func absentMentions(body string, roster []mcp.AgentMeta) []string {
+	known := map[string]bool{"team": true, "facilitator": true, "all": true, "human": true, "operator": true}
+	for _, m := range roster {
+		known[strings.ToLower(m.ID)] = true
+	}
+	var out []string
+	for _, m := range mentionRE.FindAllStringSubmatch(strings.ToLower(body), -1) {
+		if !known[m[1]] && !slices.Contains(out, m[1]) {
+			out = append(out, m[1])
+		}
+	}
+	return out
+}
+
+// facilitatorRole frames the facilitator's one-shot decisions.
+const facilitatorRole = "You are the facilitator of a team of autonomous coding agents. You see an incident brief " +
+	"and answer with a single JSON decision. Be specific and grounded in the data; prefer waiting over vague advice."
 
 // startCostMonitor folds per-agent/total spend off the journal and, when a cap is crossed, journals
 // a budget_exceeded event (surfaced in the consoles) and interrupts the runaway (#26).
@@ -643,6 +701,19 @@ func startFacilitatorDispatch(ctx context.Context, b *bus.Bus, mcpSrv *mcp.Serve
 					continue
 				}
 				roster := mcpSrv.AgentList()
+				// A request for a specific agent that isn't connected goes back to its sender — routing
+				// it to whoever else is online just interrupts the wrong agent.
+				if missing := absentMentions(req.Body, roster); len(missing) > 0 {
+					var online []string
+					for _, m := range roster {
+						online = append(online, m.ID)
+					}
+					b.Publish(bus.SenderFacilitator, bus.Agent(req.From),
+						fmt.Sprintf("Not routed: @%s isn't connected (online: %s). Address someone who is, or ask the operator.",
+							strings.Join(missing, ", @"), strings.Join(online, ", ")), agent.DeliverySteer)
+					jrnl.Append(journal.KindSystem, bus.SenderFacilitator, map[string]any{"event": "facilitator_dispatch", "rule": "absent", "request": req.Body, "missing": missing})
+					continue
+				}
 				var workers []string
 				for _, m := range roster {
 					if m.ID == req.From || strings.HasPrefix(m.ID, "consult-") {

@@ -106,7 +106,10 @@ type AgentEventReport struct {
 	Text      string         `json:"text,omitempty"`
 	Tool      string         `json:"tool,omitempty"`
 	ToolInput map[string]any `json:"toolInput,omitempty"` // trimmed (agent.TrimInput) — keeps command/file_path, drops bodies
-	CostUSD   float64        `json:"costUsd,omitempty"`
+	// ToolResult is a tool_result's output, trimmed (agent.TrimResult: its start and end) — what
+	// the agent got back, so core (and the facilitator) can see why it's retrying.
+	ToolResult string  `json:"toolResult,omitempty"`
+	CostUSD    float64 `json:"costUsd,omitempty"`
 }
 
 // EventsRequest carries a batch of agent events.

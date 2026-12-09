@@ -668,6 +668,7 @@ func spawnAgent(ctx context.Context, n *control.Node, family, agentID, role, mod
 				if ev.Tool != nil {
 					r.Tool = ev.Tool.Name
 					r.ToolInput = agent.TrimInput(ev.Tool.Input) // ship the args so core sees what the agent did
+					r.ToolResult = agent.TrimResult(ev.Tool.Result)
 				}
 				if ev.Usage != nil {
 					r.CostUSD = ev.Usage.CostUSD

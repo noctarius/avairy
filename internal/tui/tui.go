@@ -1394,6 +1394,21 @@ func (m *Model) applySystem(actor string, d map[string]any) {
 		} else {
 			m.addConversation(helpStyle.Render("⇢ facilitator routed to " + to + " (" + rule + ")"))
 		}
+	case "facilitator_decision":
+		// The facilitator's call on a stuck agent (waits stay silent).
+		agentID, _ := d["agent"].(string)
+		action, _ := d["action"].(string)
+		msg, _ := d["message"].(string)
+		reason, _ := d["reason"].(string)
+		to, _ := d["to"].(string)
+		switch action {
+		case "escalate":
+			m.addConversation(warnStyle.Render("⚑ facilitator needs you: " + agentID + " — " + reason))
+		case "handoff":
+			m.addConversation(helpStyle.Render("⚑ facilitator handed " + agentID + "'s problem to " + to + ": " + reason))
+		case "hint", "unblock":
+			m.addConversation(helpStyle.Render("⚑ facilitator → " + agentID + ": " + msg))
+		}
 	case "agent_sleeping":
 		// Idle teardown (#28): the subprocess is gone; the fleet entry persists as sleeping
 		// and the next directed message respawns it.

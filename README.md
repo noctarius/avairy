@@ -405,8 +405,16 @@ agent for the session, or deny. **Budgets.** `-budget` / `-agent-budget` (USD) w
 an agent (or the whole fleet) when spend crosses a cap. **Idle sleep.** `-idle-sleep` parks an idle
 agent (freeing its subprocess) and respawns it on the next directed message.
 
-When an agent starts looping, the facilitator can intervene with a nudge or trigger a clean-context
-`fresh_look` consult rather than letting the same edit/test cycle burn tokens indefinitely.
+When an agent gets stuck — repeating or circling the same actions, or reporting itself blocked — the
+facilitator steps in, built for unattended runs. A cheap detector spots the incident; a one-shot call to
+the core's model (Haiku by default) gets a brief of what the agent actually did and got back, the
+messages it received, what core knows (its task, approvals it waits on, conflicts) and what was already
+tried, and answers with one decision: a **specific hint** grounded in that output, a **handoff** to a
+better-placed agent, **unblock** (telling it what external thing it waits on so it stops retrying),
+**wait**, or **escalate** to you. Core enforces the policy: one decision per incident at a time, backing
+off 5 → 15 → 60 minutes, never the same message twice, at most one interrupting message per incident,
+and an escalation (`⚑ facilitator needs you`) once two attempts haven't helped. Every decision shows in
+the consoles. Without a model (`-demo`), a rule-based brain does the same from the observed output.
 
 <p align="center">
   <img src="assets/facilitator-interception.png" width="760"
@@ -559,8 +567,9 @@ admin. Certificates issued before roles existed keep full access until you set a
 - **Reconfigure** — change a running agent's model or reasoning effort from the console. It's applied
   live where the family's protocol allows (Codex per-turn overrides, Claude's `set_model`), otherwise
   deferred to the next idle boundary as a respawn that resumes context — never mid-turn.
-- **Facilitator** — watches for stuck or looping agents and *nudges*; on `@facilitator`, triages and
-  assigns. It reminds and routes — it never commands.
+- **Facilitator** — watches for stuck or looping agents and, per incident, decides one grounded step
+  (hint, handoff, unblock, wait, escalate) under a backoff/no-repeat policy; on `@facilitator`, triages
+  and assigns (a request for an agent that isn't connected goes back to its sender).
 - **Gating** — the human-in-the-loop policy: safe actions run free, risky ones block for approval
   (Claude via its PreToolUse hook, Codex via app-server approvals, Copilot/Grok via ACP).
 - **Journal** — an append-only, event-sourced log per project, under `.avairy/projects/<id>/`. The board, blackboard,

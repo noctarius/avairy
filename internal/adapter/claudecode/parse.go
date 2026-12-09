@@ -162,7 +162,7 @@ func parseLine(line []byte) (events []agent.Event, sessionID string) {
 			if b.Type == "tool_result" {
 				events = append(events, agent.Event{
 					Type: agent.EventToolResult,
-					Tool: &agent.ToolCall{ID: b.ToolUseID, Result: string(b.Content)},
+					Tool: &agent.ToolCall{ID: b.ToolUseID, Result: resultText(b.Content)},
 					Raw:  clone(line),
 				})
 			}
@@ -225,4 +225,27 @@ func clone(b []byte) []byte {
 	c := make([]byte, len(b))
 	copy(c, b)
 	return c
+}
+
+// resultText renders a tool_result's content as plain text: Claude sends either a JSON string or a
+// list of content blocks ({"type":"text","text":…}); anything else is kept as the raw JSON.
+func resultText(raw json.RawMessage) string {
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return str
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) == nil {
+		var parts []string
+		for _, b := range blocks {
+			if b.Text != "" {
+				parts = append(parts, b.Text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return string(raw)
 }

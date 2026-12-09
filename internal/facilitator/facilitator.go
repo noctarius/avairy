@@ -1,13 +1,11 @@
-// Package facilitator is avairy's minimal facilitator (DESIGN.md §5): a trigger-invoked
-// observer that nudges stuck agents — it reminds, never commands. The coordinator half is
-// deterministic, cheap stuck-detection over the event-sourced journal; the "what to say"
-// half is a pluggable Nudger (rule-based by default; an LLM nudger can drop in later).
-//
-// Nudges it can emit (all just bus messages, reusing steer/interrupt delivery):
-//   - "another agent is better positioned" (capability matchmaking — e.g. can't reproduce
-//     locally → the agent on that OS can)
-//   - "ask a peer for their opinion"
-//   - "ask the human for a decision"
+// Package facilitator is avairy's facilitator (DESIGN.md §5): a trigger-invoked observer that helps
+// stuck agents. Detection is deterministic and cheap — loops and cycles in an agent's actions, or a
+// self-reported block — over the event-sourced journal. What to do about it is a Brain's call (an
+// LLM with an incident brief: the agent's actual recent actions and results, its messages, what core
+// knows, what was already tried; or RuleBrain without one): a specific hint, a handoff to a better
+// placed agent, telling it what external thing it waits on, waiting, or escalating to the operator.
+// The policy around the brain (one decision per incident at a time, backoff, no repeats, escalation
+// after two attempts) is enforced here.
 package facilitator
 
 import (
@@ -52,63 +50,76 @@ type RosterFunc func() []Agent
 
 func (f RosterFunc) Agents() []Agent { return f() }
 
-// NudgeKind selects how a nudge is delivered.
-type NudgeKind string
-
-const (
-	NudgeRemind   NudgeKind = "nudge"    // to a specific agent
-	NudgeConsult  NudgeKind = "consult"  // suggest a specific peer
-	NudgeEscalate NudgeKind = "escalate" // surface a decision to the human
-)
-
-// Nudge is the facilitator's suggested message.
-type Nudge struct {
-	Kind NudgeKind
-	To   string // target agent id (empty for escalate/broadcast)
-	Body string
-}
-
-// Nudger decides what (if anything) to say for a trigger, given the roster. Stateless per
-// trigger — the seam where an LLM facilitator plugs in.
-type Nudger interface {
-	Decide(t Trigger, roster []Agent) []Nudge
-}
-
-// Facilitator detects triggers from journal records and publishes nudges to the bus.
+// Facilitator watches the journal for stuck agents (cheap, deterministic triggers) and, per
+// incident, asks its Brain what to do — with the policy enforced here, not trusted to the brain:
+// one decision at a time per incident, backing off between attempts (5m → 15m → 60m), never the
+// same message twice, at most one interrupting message per incident, and an escalation to the
+// operator once two attempts haven't helped.
 type Facilitator struct {
 	bus      *bus.Bus
 	roster   Roster
-	nudger   Nudger
+	brain    Brain
 	loopN    int           // identical consecutive steps that count as a loop
-	cooldown time.Duration // min gap between nudges for the same (agent, trigger)
 	handoff  time.Duration // after reaching out to a peer, how long a block counts as "awaiting", not stuck
+	backoff  []time.Duration
+	quiet    time.Duration // an incident with no trigger for this long is over
+	maxTries int           // decisions per incident before escalating
 	now      func() time.Time
-	// FreshLook, if set, runs a clean-context one-shot session (DESIGN.md §8) — the facilitator's
-	// primary tool against loops. On a detected loop it asks for an independent take and delivers
-	// the answer to the stuck agent. Spawns a real session, so it's gated by the nudge cooldown.
-	FreshLook func(ctx context.Context, question string) (string, error)
+	sync     bool // decide inline (tests); otherwise each decision runs in its own goroutine
+	// Facts, if set, returns what core knows about an agent's surroundings for its incident brief:
+	// its task, approvals it waits on, conflicts, node state.
+	Facts func(agentID string) []string
+	// Journal, if set, records every decision (facilitator_decision) and escalation for the
+	// operator's consoles and audit.
+	Journal journal.Log
 
 	mu        sync.Mutex
 	recent    map[string][]string  // agent -> recent activity signatures
 	stale     map[string]int       // agent -> consecutive actions with nothing never-seen (circling, #14a)
-	lastNudge map[string]time.Time // (agent, trigger) -> when we last nudged it
 	lastReach map[string]time.Time // agent -> when it last reached out to a peer (awaiting a reply, not stuck)
+	steps     map[string][]Step    // agent -> its recent actions with results
+	inbox     map[string][]string  // agent -> recent messages to it
+	incidents map[string]*incident // (agent, trigger kind) -> the open incident
+	history   []string             // recent decisions, project-wide
+	nextID    int
 }
 
-// New builds a Facilitator publishing as "facilitator" onto b.
-func New(b *bus.Bus, roster Roster, nudger Nudger) *Facilitator {
+// incident is one stuck episode of one agent.
+type incident struct {
+	id       string
+	attempts int
+	tried    []string // messages already sent
+	next     time.Time
+	last     time.Time // last trigger
+	busy     bool      // a decision is being made
+	woke     bool      // an interrupting message was already sent
+	done     bool      // escalated: wait for the operator (or the incident to end)
+}
+
+const (
+	maxSteps = 20
+	maxInbox = 5
+	maxMsg   = 600
+)
+
+// New builds a Facilitator publishing as "facilitator" onto b, deciding with brain.
+func New(b *bus.Bus, roster Roster, brain Brain) *Facilitator {
 	return &Facilitator{
 		bus:       b,
 		roster:    roster,
-		nudger:    nudger,
+		brain:     brain,
 		loopN:     3,
-		cooldown:  45 * time.Second,
 		handoff:   60 * time.Second,
+		backoff:   []time.Duration{5 * time.Minute, 15 * time.Minute, 60 * time.Minute},
+		quiet:     30 * time.Minute,
+		maxTries:  2,
 		now:       time.Now,
 		recent:    make(map[string][]string),
 		stale:     make(map[string]int),
-		lastNudge: make(map[string]time.Time),
 		lastReach: make(map[string]time.Time),
+		steps:     make(map[string][]Step),
+		inbox:     make(map[string][]string),
+		incidents: make(map[string]*incident),
 	}
 }
 
@@ -127,58 +138,221 @@ func (f *Facilitator) Run(ctx context.Context, sub <-chan journal.Record) {
 	}
 }
 
-// Observe inspects one record; on a detected trigger it asks the nudger and publishes — unless
-// that (agent, trigger) was nudged within the cooldown, which keeps a flapping agent from
-// being nudged on every status report. An agent reporting progress clears its blocked
-// cooldown, so a genuine later block nudges promptly instead of waiting out the window.
+// Observe folds one record into what the facilitator knows and, on a trigger, handles the incident.
 func (f *Facilitator) Observe(rec journal.Record) {
 	f.trackReach(rec)
+	f.trackContext(rec)
 	if agentID, status, ok := reportStatus(rec); ok && status != "blocked" && status != "low_confidence" {
-		f.clearCooldown(agentID, TriggerBlocked)
+		f.closeIncident(agentID, TriggerBlocked) // it reports progress: that block is over
 	}
 	// A gated request nobody answered (§7) is the one repeat that is not the agent's doing: the
 	// broker fails closed, the action never happened, and re-asking is the correct move. Clearing
-	// the window means the retries on either side of the timeout don't accumulate into a cycle —
-	// the live incident was an operator away from the keyboard turning three re-requests of one
-	// commit into a "you're repeating the same step" nudge plus a wasted fresh-look session.
+	// the window means the retries on either side of the timeout don't accumulate into a cycle.
 	if agentID, ok := gateTimedOut(rec); ok {
 		f.mu.Lock()
 		f.resetLoop(agentID)
 		f.mu.Unlock()
 	}
 	t, ok := f.detect(rec)
-	if !ok || f.suppressed(t) {
+	if !ok {
 		return
 	}
 	// An agent that just reached out to a peer and then reports blocked/low_confidence is awaiting a
-	// reply, not stuck — nudging it to "consult a peer" it already messaged is noise (the incident:
-	// linux handed a scope decision to macos, then was told to hand off to macos). Loops are unaffected.
+	// reply, not stuck.
 	if t.Kind == TriggerBlocked && f.awaitingReply(t.Agent) {
 		return
 	}
-	for _, n := range f.nudger.Decide(t, f.roster.Agents()) {
-		f.publish(n)
+	inc, brief, escalate, ok := f.open(t)
+	if !ok {
+		return
 	}
-	f.markNudged(t)
-
-	// A loop is exactly what ephemeral fresh-look is for: get an unanchored take and hand it to
-	// the stuck agent. Async — it spawns a session; the cooldown above already rate-limits it.
-	if t.Kind == TriggerLoop && f.FreshLook != nil {
-		go f.runFreshLook(t)
+	if escalate {
+		f.escalate(t, inc, "still stuck after "+fmt.Sprint(inc.attempts-1)+" facilitator attempts: "+t.Detail)
+		return
+	}
+	decide := func() {
+		d, err := f.brain.Decide(context.Background(), brief)
+		if err != nil {
+			d = Decision{Action: ActWait, Reason: "no decision: " + err.Error()}
+		}
+		f.apply(t, inc, d)
+	}
+	if f.sync {
+		decide()
+	} else {
+		go decide()
 	}
 }
 
-func (f *Facilitator) runFreshLook(t Trigger) {
-	q := fmt.Sprintf("Agent %q is stuck repeating the same step (%s). With no prior context or "+
-		"assumptions, what is it most likely missing, and what concretely different approach should "+
-		"it try? Be brief.", t.Agent, t.Detail)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	ans, err := f.FreshLook(ctx, q)
-	if err != nil || strings.TrimSpace(ans) == "" {
+// open starts or continues the incident for t, unless it's backing off or a decision is pending.
+// It returns the incident brief to decide on, or escalate when attempts are used up.
+func (f *Facilitator) open(t Trigger) (inc *incident, brief Incident, escalate, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.now()
+	key := nudgeKey(t.Agent, t.Kind)
+	inc = f.incidents[key]
+	if inc != nil && now.Sub(inc.last) > f.quiet {
+		inc = nil // long quiet since the last trigger: a new incident
+	}
+	if inc == nil {
+		f.nextID++
+		inc = &incident{id: fmt.Sprintf("i%d", f.nextID)}
+		f.incidents[key] = inc
+	}
+	inc.last = now
+	if inc.busy || inc.done || now.Before(inc.next) {
+		return nil, Incident{}, false, false
+	}
+	inc.attempts++
+	if inc.attempts > f.maxTries {
+		inc.done = true
+		return inc, Incident{}, true, true
+	}
+	inc.busy = true
+	brief = Incident{
+		ID: inc.id, Agent: t.Agent, Kind: t.Kind, Detail: t.Detail, Attempt: inc.attempts,
+		Steps: append([]Step(nil), f.steps[t.Agent]...), Inbox: append([]string(nil), f.inbox[t.Agent]...),
+		Tried: append([]string(nil), inc.tried...), History: append([]string(nil), f.history...),
+		Roster: f.roster.Agents(),
+	}
+	if f.Facts != nil {
+		f.mu.Unlock()
+		brief.Facts = f.Facts(t.Agent)
+		f.mu.Lock()
+	}
+	return inc, brief, false, true
+}
+
+// apply carries a decision out under the policy, and records it.
+func (f *Facilitator) apply(t Trigger, inc *incident, d Decision) {
+	d.Message = clip(strings.TrimSpace(d.Message), maxMsg)
+	f.mu.Lock()
+	inc.busy = false
+	step := inc.attempts - 1
+	if step >= len(f.backoff) {
+		step = len(f.backoff) - 1
+	}
+	inc.next = f.now().Add(f.backoff[step])
+	if d.Message != "" && slices.ContainsFunc(inc.tried, func(s string) bool { return sameMessage(s, d.Message) }) {
+		d = Decision{Action: ActWait, Reason: "would repeat an earlier message"}
+	}
+	if (d.Action == ActHandoff) && (d.To == "" || d.To == t.Agent || !f.inRoster(d.To)) {
+		d = Decision{Action: ActWait, Reason: "handoff to an unknown agent " + d.To}
+	}
+	if d.Message == "" && (d.Action == ActHint || d.Action == ActUnblock || d.Action == ActHandoff) {
+		d.Action = ActWait
+	}
+	wake := !inc.woke && d.Action != ActWait && d.Action != ActEscalate
+	if wake {
+		inc.woke = true
+	}
+	if d.Message != "" && d.Action != ActWait {
+		inc.tried = append(inc.tried, d.Message)
+	}
+	if d.Action != ActWait {
+		f.history = append(f.history, fmt.Sprintf("%s (%s): %s — %s", t.Agent, t.Kind, d.Action, clip(d.Reason, 120)))
+		if len(f.history) > 10 {
+			f.history = f.history[len(f.history)-10:]
+		}
+	}
+	f.mu.Unlock()
+
+	f.record(t, inc, d)
+	switch d.Action {
+	case ActHint, ActUnblock:
+		f.send(t.Agent, d.Message, wake)
+	case ActHandoff:
+		f.send(d.To, "from the facilitator — "+d.Message, true)
+		f.send(t.Agent, fmt.Sprintf("I've asked %s to look at this (%s).", d.To, clip(d.Reason, 200)), false)
+	case ActEscalate:
+		f.mu.Lock()
+		inc.done = true
+		f.mu.Unlock()
+	}
+}
+
+// send delivers a facilitator message: waking the agent, or as context it sees on its next turn.
+func (f *Facilitator) send(to, body string, wake bool) {
+	f.bus.Send(bus.Message{From: bus.SenderFacilitator, To: bus.Agent(to), Body: body, Delivery: agent.DeliverySteer, NoWake: !wake})
+}
+
+func (f *Facilitator) escalate(t Trigger, inc *incident, reason string) {
+	f.record(t, inc, Decision{Action: ActEscalate, Reason: reason})
+}
+
+// record journals a decision (the consoles show all but waits).
+func (f *Facilitator) record(t Trigger, inc *incident, d Decision) {
+	if f.Journal == nil {
 		return
 	}
-	f.bus.Publish("facilitator", bus.Agent(t.Agent), "fresh look (no prior context) on your loop — "+ans, agent.DeliverySteer)
+	f.Journal.Append(journal.KindSystem, bus.SenderFacilitator, map[string]any{
+		"event": "facilitator_decision", "agent": t.Agent, "trigger": string(t.Kind), "detail": t.Detail,
+		"action": d.Action, "to": d.To, "message": d.Message, "reason": d.Reason, "incident": inc.id, "attempt": inc.attempts,
+	})
+}
+
+func (f *Facilitator) inRoster(id string) bool {
+	for _, a := range f.roster.Agents() {
+		if a.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// closeIncident ends agent's open incident of kind k (it made progress).
+func (f *Facilitator) closeIncident(agentID string, k TriggerKind) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.incidents, nudgeKey(agentID, k))
+}
+
+// trackContext keeps each agent's recent actions (with results) and the messages it received — the
+// material of an incident brief.
+func (f *Facilitator) trackContext(rec journal.Record) {
+	switch rec.Kind {
+	case journal.KindAgentEvent:
+		ev, ok := rec.Data.(agent.Event)
+		if !ok || ev.Tool == nil {
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		steps := f.steps[rec.Actor]
+		switch ev.Type {
+		case agent.EventToolUse:
+			steps = append(steps, Step{Tool: ev.Tool.Name, Input: clip(oneLine(agent.ToolSummary(ev.Tool)), 200)})
+			if len(steps) > maxSteps {
+				steps = steps[len(steps)-maxSteps:]
+			}
+		case agent.EventToolResult:
+			if len(steps) > 0 && steps[len(steps)-1].Result == "" {
+				steps[len(steps)-1].Result = clip(strings.TrimSpace(ev.Tool.Result), 600)
+			}
+		}
+		f.steps[rec.Actor] = steps
+	case journal.KindMessage:
+		m, ok := rec.Data.(bus.Message)
+		if !ok || m.Interrupt || m.To.Kind != bus.ToAgent || m.From == bus.SenderFacilitator {
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		in := append(f.inbox[m.To.Value], m.From+": "+clip(oneLine(m.Body), 300))
+		if len(in) > maxInbox {
+			in = in[len(in)-maxInbox:]
+		}
+		f.inbox[m.To.Value] = in
+	}
+}
+
+// sameMessage reports whether two messages say essentially the same (case/space-insensitive
+// prefix match), so a rephrased repeat still counts.
+func sameMessage(a, b string) bool {
+	na, nb := strings.ToLower(oneLine(a)), strings.ToLower(oneLine(b))
+	n := min(len(na), len(nb), 80)
+	return n > 0 && na[:n] == nb[:n]
 }
 
 // reportStatus extracts (agent, status) from a report_status system record.
@@ -332,40 +506,7 @@ func cycleDetail(block []string) string {
 	return strings.Join(parts, " → ")
 }
 
-func (f *Facilitator) publish(n Nudge) {
-	switch n.Kind {
-	case NudgeEscalate:
-		f.bus.Publish("facilitator", bus.Broadcast(), "needs a human decision: "+n.Body, agent.DeliverySteer)
-	default:
-		to := bus.Broadcast()
-		if n.To != "" {
-			to = bus.Agent(n.To)
-		}
-		f.bus.Publish("facilitator", to, n.Body, agent.DeliverySteer)
-	}
-}
-
 func nudgeKey(agentID string, k TriggerKind) string { return agentID + "\x00" + string(k) }
-
-// suppressed reports whether this (agent, trigger) was nudged within the cooldown window.
-func (f *Facilitator) suppressed(t Trigger) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	last, ok := f.lastNudge[nudgeKey(t.Agent, t.Kind)]
-	return ok && f.now().Sub(last) < f.cooldown
-}
-
-func (f *Facilitator) markNudged(t Trigger) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.lastNudge[nudgeKey(t.Agent, t.Kind)] = f.now()
-}
-
-func (f *Facilitator) clearCooldown(agentID string, k TriggerKind) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	delete(f.lastNudge, nudgeKey(agentID, k))
-}
 
 // trackReach records when an agent reaches out to another party — a directed message to a peer, a
 // role, the team, or the facilitator dispatcher. Such an agent that then reports blocked is awaiting

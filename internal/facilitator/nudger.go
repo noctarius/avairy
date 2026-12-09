@@ -1,50 +1,10 @@
 package facilitator
 
 import (
-	"fmt"
 	"regexp"
 	"sort"
 	"strings"
 )
-
-// RuleNudger is the default, zero-LLM nudger. It implements the facilitator's core moves
-// deterministically; an LLM-backed Nudger can replace it without touching trigger detection.
-type RuleNudger struct{}
-
-func (RuleNudger) Decide(t Trigger, roster []Agent) []Nudge {
-	switch t.Kind {
-	case TriggerLoop:
-		return []Nudge{{
-			Kind: NudgeRemind,
-			To:   t.Agent,
-			Body: "You seem to be repeating the same step. Try a fresh perspective — start an " +
-				"ephemeral session for a clean look, or ask a peer for their opinion.",
-		}}
-
-	case TriggerBlocked:
-		// 1) Capability matchmaking: if the blocker text refers to a capability some other agent
-		//    has (and the blocked one lacks), suggest handing off (the "better positioned" nudge).
-		if peer, caps := bestPeer(roster, t.Agent, t.Detail); peer != "" {
-			return []Nudge{{
-				Kind: NudgeConsult,
-				To:   t.Agent,
-				Body: fmt.Sprintf("%s looks better positioned for this (%s) — consider handing "+
-					"off the repro or asking them to try it.", peer, capStr(caps)),
-			}}
-		}
-		// 2) Otherwise suggest consulting any available peer.
-		if peer := firstPeer(roster, t.Agent); peer != "" {
-			return []Nudge{{
-				Kind: NudgeRemind,
-				To:   t.Agent,
-				Body: fmt.Sprintf("You reported being blocked. Consider asking %s for their opinion.", peer),
-			}}
-		}
-		// 3) No peer can help → escalate to the human.
-		return []Nudge{{Kind: NudgeEscalate, Body: "an agent is blocked and no peer can help: " + t.Detail}}
-	}
-	return nil
-}
 
 // bestPeer finds the peer best positioned for a blocker: the one with the most capabilities the
 // blocker text refers to (by value, synonyms, or key) that the blocked agent itself lacks. It's

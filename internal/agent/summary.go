@@ -176,3 +176,19 @@ func trunc(s string, n int) string {
 	}
 	return s[:n] + "…"
 }
+
+// resultHead / resultTail bound a tool result shipped to core: its start (what ran) and its end
+// (where errors and exit codes land), with the middle elided.
+const (
+	resultHead = 400
+	resultTail = 1200
+)
+
+// TrimResult shortens a tool result to its first resultHead and last resultTail bytes.
+func TrimResult(s string) string {
+	if len(s) <= resultHead+resultTail+20 {
+		return s
+	}
+	head, tail := s[:resultHead], s[len(s)-resultTail:]
+	return strings.ToValidUTF8(head, "") + "\n… [" + strconv.Itoa(len(s)-resultHead-resultTail) + " bytes elided] …\n" + strings.ToValidUTF8(tail, "")
+}

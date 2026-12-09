@@ -312,8 +312,8 @@ func (ch *Channel) handleEvents(_ string, w http.ResponseWriter, r *http.Request
 			continue
 		}
 		ev := agent.Event{Type: agent.EventType(e.Type), Text: e.Text}
-		if e.Tool != "" {
-			ev.Tool = &agent.ToolCall{Name: e.Tool, Input: e.ToolInput}
+		if e.Tool != "" || e.ToolResult != "" {
+			ev.Tool = &agent.ToolCall{Name: e.Tool, Input: e.ToolInput, Result: e.ToolResult}
 		}
 		if e.CostUSD != 0 {
 			ev.Usage = &agent.Usage{CostUSD: e.CostUSD}
