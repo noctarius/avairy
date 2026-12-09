@@ -41,6 +41,7 @@ type runtimeDeps struct {
 	localBase   string            // http://127.0.0.1:<port>: the loopback bus + operator API
 	coreJournal journal.Log       // core-wide audit trail (nil → not recorded)
 	retention   journal.Retention // how much sealed journal history projects keep (zero → all)
+	access      *operator.Access  // operator certs, invites, revocation (nil → any CA-signed operator cert)
 }
 
 // projectRuntime is one running project on core: its state (coreProject) plus everything that
@@ -260,7 +261,7 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 		Notes:     func() []board.Note { return mcpSrv.Blackboard().Read("") }, // blackboard view (#27)
 		Approvals: fleetApprovals{rs: rs, own: id}, Conflicts: rt.conflicts, Bus: b,
 		Projects: d.store, CoreJournal: d.coreJournal, Project: id,
-		AgentProjects: rs.agentProjects,
+		AgentProjects: rs.agentProjects, Access: d.access,
 	}
 	rt.svc = svc
 	svc.ProjectOpen = rs.isPrimary

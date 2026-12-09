@@ -152,20 +152,20 @@ func (ca *CA) ClientTLS(nodeID string) (certPEM, keyPEM []byte, err error) {
 	return certPEM, keyPEM, nil
 }
 
-// OperatorTLS issues a client cert for a human operator (browser / avairy-tui mTLS, #30). Its
-// identity lives in a DISTINCT URI SAN (avairy-operator:<name>) so an operator cert is never
-// mistaken for a node cert, nor a node cert for an operator.
-func (ca *CA) OperatorTLS(name string) (certPEM, keyPEM []byte, err error) {
+// OperatorCert issues a client cert for a human operator (browser / avairy-tui mTLS, #30), valid
+// for validFor. Its identity lives in a DISTINCT URI SAN (avairy-operator:<name>) so an operator
+// cert is never mistaken for a node cert, nor a node cert for an operator.
+func (ca *CA) OperatorCert(name string, validFor time.Duration) (*x509.Certificate, *ecdsa.PrivateKey, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serialNumber(),
-		Subject:      pkix.Name{CommonName: name},
+		Subject:      pkix.Name{CommonName: name, Organization: []string{"avairy operator"}},
 		URIs:         []*url.URL{{Scheme: "avairy-operator", Opaque: name}},
 		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().AddDate(10, 0, 0),
+		NotAfter:     time.Now().Add(validFor),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
@@ -173,33 +173,44 @@ func (ca *CA) OperatorTLS(name string) (certPEM, keyPEM []byte, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cert, key, nil
+}
+
+// OperatorTLS issues an operator client cert as PEM (for a join bundle).
+func (ca *CA) OperatorTLS(name string) (certPEM, keyPEM []byte, err error) {
+	cert, key, err := ca.OperatorCert(name, OperatorCertValidity)
+	if err != nil {
+		return nil, nil, err
+	}
 	keyDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
 		return nil, nil, err
 	}
-	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	return certPEM, keyPEM, nil
 }
 
-// OperatorP12 mints an operator client cert and encodes it (with the CA in the chain) as a
-// password-protected PKCS#12 bundle for import into a browser / OS keychain (#30).
-func (ca *CA) OperatorP12(name, password string) ([]byte, error) {
-	certPEM, keyPEM, err := ca.OperatorTLS(name)
+// EncodeOperatorP12 packs an operator cert + key (with the CA in the chain) into a password-protected
+// PKCS#12 bundle for import into a browser / OS keychain. It uses the legacy 3DES/SHA-1 encoding:
+// the macOS keychain (and older Windows) refuse the modern AES one, and the bundle is short-lived
+// and password-protected anyway.
+func EncodeOperatorP12(ca *CA, cert *x509.Certificate, key *ecdsa.PrivateKey, password string) ([]byte, error) {
+	return pkcs12.LegacyDES.Encode(key, cert, []*x509.Certificate{ca.cert}, password)
+}
+
+// OperatorP12 mints an operator client cert and returns it as a PKCS#12 bundle plus the cert.
+func (ca *CA) OperatorP12(name, password string) ([]byte, *x509.Certificate, error) {
+	cert, key, err := ca.OperatorCert(name, OperatorCertValidity)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	cb, _ := pem.Decode(certPEM)
-	kb, _ := pem.Decode(keyPEM)
-	cert, err := x509.ParseCertificate(cb.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	key, err := x509.ParseECPrivateKey(kb.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	return pkcs12.Modern.Encode(key, cert, []*x509.Certificate{ca.cert}, password)
+	p12, err := EncodeOperatorP12(ca, cert, key, password)
+	return p12, cert, err
 }
 
 // OperatorIDFromCert returns the operator name from a verified client cert's avairy-operator: URI

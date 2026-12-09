@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 
-	"avairy/internal/control"
 	"avairy/internal/journal"
 )
 
@@ -62,6 +61,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(PathClose, s.auth(s.handleClose))
 	mux.HandleFunc(PathSearch, s.auth(s.handleSearch))
 	s.registerProjectRoutes(mux)
+	s.registerAccessRoutes(mux)
 	return mux
 }
 
@@ -72,14 +72,14 @@ func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		// mTLS (#30): a verified operator client cert authenticates without a token. Only an operator
-		// cert (avairy-operator: SAN) qualifies — a node cert, though CA-signed, does not.
-		if r.TLS != nil {
-			for _, chain := range r.TLS.VerifiedChains {
-				if len(chain) > 0 && control.OperatorIDFromCert(chain[0]) != "" {
-					h(w, r)
-					return
-				}
-			}
+		// cert (avairy-operator: SAN) qualifies — a node cert, though CA-signed, does not — and only
+		// while it isn't revoked.
+		if ok, presented := s.svc.Access.certAllowed(r); ok {
+			h(w, r)
+			return
+		} else if presented {
+			http.Error(w, "operator certificate revoked", http.StatusForbidden)
+			return
 		}
 		// Bearer header (API clients) OR ?token= query param — the browser's EventSource can't set
 		// headers, so the web UI passes the token in the URL.

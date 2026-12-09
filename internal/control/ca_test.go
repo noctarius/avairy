@@ -199,7 +199,7 @@ func TestOperatorP12RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p12, err := ca.OperatorP12("op", "secret123")
+	p12, _, err := ca.OperatorP12("op", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -128,6 +128,8 @@ func coreCommand() *cli.Command {
 				Action: func(ctx context.Context, cmd *cli.Command) error { return runCore(ctx, cmd, true) }},
 			addNodeCommand(),
 			addOperatorCommand(),
+			inviteCommand(),
+			operatorsCommand(),
 		},
 	}
 }
@@ -226,13 +228,22 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 		})
 	}
 
+	// Operator access: issued operator certs and invite links (`avairy core invite`), with
+	// revocation. Invite links are enabled once the control API serves core's own TLS.
+	opReg, err := control.OpenOperatorRegistry(".avairy")
+	if err != nil {
+		fail("open operator registry", err)
+	}
+	defer opReg.Flush()
+	access := operator.NewAccess(opReg, logOf(coreJournal))
+
 	// An LLM-backed fresh look / dispatch picker needs a real agent family, so it's gated to -live or
 	// a control server (a -demo mock loop must not spend credits).
 	rs := newRuntimes(ctx, runtimeDeps{
 		store: projects, family: *family, model: *model, gateEdits: *gateEdits,
 		budget: *budget, agentBudget: *agentBudget, realAgents: *live || *advertise != "",
 		controlOn: *advertise != "", opToken: opToken, web: *web, httpLog: httpLog, localBase: localBase,
-		coreJournal: logOf(coreJournal), retention: retention,
+		coreJournal: logOf(coreJournal), retention: retention, access: access,
 	})
 	defer rs.stopAll()
 	primary, err := rs.start(meta)
@@ -258,7 +269,7 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	if *advertise != "" {
 		serveControlAPI(controlDeps{
 			ctx: ctx, rs: rs,
-			ca: ca, serverCert: serverCert, caPEM: caPEM,
+			ca: ca, serverCert: serverCert, caPEM: caPEM, access: access,
 			opToken: opToken, httpLog: httpLog, mtlsEnabled: mtlsEnabled,
 			tlsCert: tlsCert, tlsKey: tlsKey,
 			advertise: advertise, advertisePort: advertisePort, send: send, tlsAuto: tlsAuto, web: web, headless: headless,
@@ -327,6 +338,7 @@ type controlDeps struct {
 	ctx         context.Context
 	rs          *runtimes
 	ca          *control.CA
+	access      *operator.Access
 	serverCert  tls.Certificate
 	caPEM       []byte
 	opToken     string
@@ -391,6 +403,11 @@ func serveControlAPI(d controlDeps) {
 	go core.RunLiveness(ctx) // mark nodes offline when heartbeats lapse
 
 	ctrlURL := ctrlScheme + "://" + net.JoinHostPort(*advertise, *advertisePort)
+	if *tlsAuto && d.access != nil {
+		// Core requests client certs from its own CA on this listener, so a browser cert minted from
+		// an invite link authenticates here.
+		d.access.EnableInvites(ca, ctrlURL)
+	}
 	// The MCP bus rides the same endpoint; the node's proxy dials this base and appends /mcp, so the
 	// bundled base must NOT carry the path. One reachable port now covers control + operator + bus.
 	busBase := ctrlURL
@@ -1126,58 +1143,6 @@ func addNodeCommand() *cli.Command {
 				// /mcp to this base. One reachable port covers both.
 				Core: coreURL, Bus: coreURL, CA: ca.CertPEM(), NodeID: cmd.String("id"), ClientCert: cert, ClientKey: key,
 			}))
-			return nil
-		},
-	}
-}
-
-// addOperatorCommand (`avairy core add-operator`) invites an operator console. It mints ONE
-// operator client cert and emits it in both forms the console can use: a password-protected .p12
-// to import into a browser / OS keychain, and a join bundle (CA + cert + key) so
-// `avairy tui connect --join-file <file>` authenticates by mTLS. Run on the core host.
-func addOperatorCommand() *cli.Command {
-	return &cli.Command{
-		Name:  "add-operator",
-		Usage: "invite an operator console: mint a cert (.p12 for the browser + join for `tui connect`)",
-		Flags: []cli.Flag{
-			&cli.StringFlag{Name: "name", Value: "operator", Usage: "operator identity embedded in the cert"},
-			&cli.StringFlag{Name: "advertise", Required: true, Usage: "core host/IP the console will dial (must match core's --advertise / cert SAN)"},
-			&cli.StringFlag{Name: "advertise-port", Value: defaultPort, Usage: "core port the console will dial"},
-			&cli.StringFlag{Name: "dir", Value: ".avairy", Usage: "directory holding the CA (ca.crt/ca.key)"},
-			&cli.StringFlag{Name: "p12", Value: "operator.p12", Usage: "output PKCS#12 file to import into the browser"},
-			&cli.StringFlag{Name: "join", Value: "operator.join", Usage: "output join bundle for `avairy tui connect --join-file`"},
-			&cli.StringFlag{Name: "password", Usage: "PKCS#12 password (default: random, printed)"},
-		},
-		Action: func(_ context.Context, cmd *cli.Command) error {
-			coreURL := "https://" + net.JoinHostPort(cmd.String("advertise"), cmd.String("advertise-port"))
-			ca, err := control.EnsureCA(cmd.String("dir"))
-			if err != nil {
-				return fmt.Errorf("ca: %w", err)
-			}
-			name := cmd.String("name")
-			pw := cmd.String("password")
-			if pw == "" {
-				pw = operator.RandomToken()[:16]
-			}
-			// One identity, two artifacts: the .p12 for browser import…
-			p12, err := ca.OperatorP12(name, pw)
-			if err != nil {
-				return err
-			}
-			if err := os.WriteFile(cmd.String("p12"), p12, 0o600); err != nil {
-				return fmt.Errorf("write p12: %w", err)
-			}
-			fmt.Printf("wrote %s (password: %s) — import into your browser/OS keychain, then open the console with NO ?token=\n", cmd.String("p12"), pw)
-			// …and a join bundle carrying the same cert+key, for the remote TUI (mTLS).
-			cert, key, err := ca.OperatorTLS(name)
-			if err != nil {
-				return fmt.Errorf("operator cert: %w", err)
-			}
-			join := control.EncodeJoin(control.JoinBundle{Core: coreURL, CA: ca.CertPEM(), ClientCert: cert, ClientKey: key})
-			if err := os.WriteFile(cmd.String("join"), []byte(join), 0o600); err != nil {
-				return fmt.Errorf("write join: %w", err)
-			}
-			fmt.Printf("wrote %s — attach with: avairy tui connect --join-file %s\n", cmd.String("join"), cmd.String("join"))
 			return nil
 		},
 	}

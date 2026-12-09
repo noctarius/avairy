@@ -21,6 +21,9 @@ import (
 // so the action logic — injection, approvals, conflict delegation, commits — lives in one place.
 type Services struct {
 	Journal journal.Log
+	// Access is core's operator-cert registry (invites, revocation); shared by every project. nil →
+	// any CA-signed operator cert is accepted and there are no invite routes.
+	Access *Access
 	// JournalIndex is the queryable SQLite projection for history search / cold-archive lookup. nil
 	// when the index failed to open (search disabled; the journal itself is unaffected).
 	JournalIndex *index.Index

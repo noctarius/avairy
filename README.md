@@ -338,8 +338,9 @@ channels between machines support, in order of preference:
    participant authenticates with a client certificate. A node's identity is its node id, in the
    certificate's URI SAN (`avairy:<id>`); an **operator** certificate carries a *distinct* SAN, so a
    node can never pose as an operator. Cert auth is stateless, enabling transparent re-enrollment.
-   Invite a node with `avairy core add-node`, an operator console with `avairy core add-operator`
-   (which emits both a browser `.p12` and a join for `avairy tui connect`).
+   Invite a node with `avairy core add-node`, a browser with `avairy core invite` (a one-time link
+   that installs its certificate), or a remote TUI with `avairy core add-operator`. Operator
+   certificates are recorded and revocable (`avairy core operators revoke`).
 2. **TLS + a temporary token** — opt-in via `core run --allow-token-join`. Token enrollment is **off
    by default**; when enabled it's a deliberate, temporary path (per-node bound, auto-rotating), and
    a token-joined node is treated as ephemeral. The token is a bearer secret — prefer a cert.
@@ -489,10 +490,18 @@ One console, three ways to run it — all over the same operator API, all stream
   <p align="center"><sub>Long-form technical updates stay readable: markdown, inline code, and structured summaries render directly in the transcript.</sub></p>
 
 **Operator auth** is the operator token by default, or — preferred — an **mTLS operator
-certificate**: `avairy core add-operator` mints one identity and writes both a password-protected
-`operator.p12` (import into your browser / OS keychain, then open the console with no token in the
-URL) **and** a join bundle for `avairy tui connect --join-file` — so the same certificate
-authenticates the browser and the remote TUI.
+certificate**, which needs core running with `--tls-auto`:
+
+- **A browser: `avairy core invite --name <who>`** prints a one-time link. Opening it offers core's
+  CA (so the browser trusts core) and a personal certificate (`.p12` plus the password to import it
+  with), and switches to the console once the browser presents the certificate. From then on the
+  console opens with no token in the URL. The link works until its certificate is first used, or
+  until it expires (`--expires`, default 24h); send it to someone else to give them access.
+- **A remote TUI (or a browser, by hand): `avairy core add-operator`** mints one identity and writes
+  both a password-protected `operator.p12` and a join bundle for `avairy tui connect --join-file`.
+- **`avairy core operators`** lists issued certificates (with when each was last seen) and invite
+  links; **`avairy core operators revoke <name|serial|invite-id>`** locks them out. Certificates are
+  valid for a year.
 
 ## Concepts
 
@@ -547,7 +556,10 @@ prints the full set; `avairy version` prints the build.
 
 **`avairy core add-node --id <node> --advertise <host>`** issues an mTLS client-cert join (prints
 it). **`avairy core add-operator --advertise <host>`** mints an operator identity → a browser `.p12`
-plus a join for `tui connect`. (Both take `--advertise-port` to override the default `7700`.)
+plus a join for `tui connect` (`--out-join`). (Both take `--advertise-port` to override the default
+`7700`.) **`avairy core invite --name <who>`** prints a one-time link that installs an operator
+certificate in a browser; **`avairy core operators [list | revoke <name|serial|invite-id>]`**
+manages issued certificates and invites. Both talk to the core running in this workspace.
 `avairy hook …` is the internal PreToolUse shim (not run by hand).
 
 ### `avairy node join` (the agent daemon — one per agent)
