@@ -2,12 +2,10 @@ package operator
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"avairy/internal/journal"
 )
@@ -45,54 +43,26 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(PathUI, handleUI)
 		mux.Handle(PathUI+"/vendor/", vendorHandler()) // markdown/sanitize/highlight libs (#23)
 	}
-	mux.HandleFunc(PathStream, s.auth(s.handleStream))
-	mux.HandleFunc(PathState, s.auth(s.handleState))
-	mux.HandleFunc(PathInject, s.auth(s.handleInject))
-	mux.HandleFunc(PathReact, s.auth(s.handleReact))
-	mux.HandleFunc(PathInterrupt, s.auth(s.handleInterrupt))
+	// Every route requires a permission in this server's project (perm.go); approvals check the
+	// project of the request they rule on.
+	mux.HandleFunc(PathStream, s.allow(PermView, s.handleStream))
+	mux.HandleFunc(PathState, s.allow(PermView, s.handleState))
+	mux.HandleFunc(PathInject, s.allow(PermMessage, s.handleInject))
+	mux.HandleFunc(PathReact, s.allow(PermMessage, s.handleReact))
+	mux.HandleFunc(PathInterrupt, s.allow(PermInterrupt, s.handleInterrupt))
 	mux.HandleFunc(PathApproval, s.auth(s.handleApproval))
-	mux.HandleFunc(PathConflict, s.auth(s.handleConflict))
-	mux.HandleFunc(PathReconfigure, s.auth(s.handleReconfigure))
-	mux.HandleFunc(PathCompact, s.auth(s.handleCompact))
-	mux.HandleFunc(PathClear, s.auth(s.handleClear))
-	mux.HandleFunc(PathCommit, s.auth(s.handleCommit))
+	mux.HandleFunc(PathConflict, s.allow(PermResolve, s.handleConflict))
+	mux.HandleFunc(PathReconfigure, s.allow(PermConfigure, s.handleReconfigure))
+	mux.HandleFunc(PathCompact, s.allow(PermConfigure, s.handleCompact))
+	mux.HandleFunc(PathClear, s.allow(PermConfigure, s.handleClear))
+	mux.HandleFunc(PathCommit, s.allow(PermCommit, s.handleCommit))
 	mux.HandleFunc(PathToken, s.auth(s.handleToken))
-	mux.HandleFunc(PathConsult, s.auth(s.handleConsult))
-	mux.HandleFunc(PathClose, s.auth(s.handleClose))
-	mux.HandleFunc(PathSearch, s.auth(s.handleSearch))
+	mux.HandleFunc(PathConsult, s.allow(PermConsult, s.handleConsult))
+	mux.HandleFunc(PathClose, s.allow(PermConsult, s.handleClose))
+	mux.HandleFunc(PathSearch, s.allow(PermView, s.handleSearch))
 	s.registerProjectRoutes(mux)
 	s.registerAccessRoutes(mux)
 	return mux
-}
-
-func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if s.token == "" {
-			h(w, r) // open (dev)
-			return
-		}
-		// mTLS (#30): a verified operator client cert authenticates without a token. Only an operator
-		// cert (avairy-operator: SAN) qualifies — a node cert, though CA-signed, does not — and only
-		// while it isn't revoked.
-		if ok, presented := s.svc.Access.certAllowed(r); ok {
-			h(w, r)
-			return
-		} else if presented {
-			http.Error(w, "operator certificate revoked", http.StatusForbidden)
-			return
-		}
-		// Bearer header (API clients) OR ?token= query param — the browser's EventSource can't set
-		// headers, so the web UI passes the token in the URL.
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if got == "" {
-			got = r.URL.Query().Get("token")
-		}
-		if subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		h(w, r)
-	}
 }
 
 // handleStream replays the journal backfill then streams new records as SSE. It subscribes BEFORE
@@ -127,7 +97,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 		writeRaw(w, "event: gap\ndata: "+strconv.FormatUint(gapUntil, 10)+"\n\n")
 	}
+	svc := s.as(r)
 	for _, rec := range backfill {
+		if !svc.visible(rec) {
+			continue
+		}
 		writeRecord(w, rec)
 	}
 	writeRaw(w, "event: "+readyEvent+"\ndata: {}\n\n")
@@ -140,6 +114,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		case rec, ok := <-sub:
 			if !ok {
 				return
+			}
+			if !svc.visible(rec) {
+				continue
 			}
 			writeRecord(w, rec)
 			flusher.Flush()
@@ -170,7 +147,7 @@ func writeRecord(w http.ResponseWriter, rec journal.Record) {
 func writeRaw(w http.ResponseWriter, s string) { _, _ = w.Write([]byte(s)) }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, s.svc.state())
+	writeJSON(w, s.as(r).state())
 }
 
 // handleSearch runs a full-text search over journal history via the SQLite projection, returning
@@ -196,7 +173,7 @@ func (s *Server) handleInject(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	s.svc.Inject(req.Target, req.Body)
+	s.as(r).Inject(req.Target, req.Body)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -205,12 +182,12 @@ func (s *Server) handleReact(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	s.svc.React(req.Seq, req.Kind)
+	s.as(r).React(req.Seq, req.Kind)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleInterrupt(w http.ResponseWriter, r *http.Request) {
-	s.svc.Interrupt()
+	s.as(r).Interrupt()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -219,7 +196,10 @@ func (s *Server) handleApproval(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	s.svc.ResolveApproval(req.ID, req.Decision)
+	if !s.require(w, r, PermApprove, s.svc.ApprovalProject(req.ID)) {
+		return
+	}
+	s.as(r).ResolveApproval(req.ID, req.Decision)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -228,7 +208,7 @@ func (s *Server) handleConflict(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	s.svc.ResolveConflict(req.ID, req.Decision, req.Target)
+	s.as(r).ResolveConflict(req.ID, req.Decision, req.Target)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -237,11 +217,7 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if s.svc.Commit == nil {
-		writeJSON(w, commitResponse{Error: "core has no git repo"})
-		return
-	}
-	hash, err := s.svc.Commit(req.Message)
+	hash, err := s.as(r).CommitAs(req.Message)
 	resp := commitResponse{Hash: hash}
 	if err != nil {
 		resp.Error = err.Error()
@@ -254,7 +230,7 @@ func (s *Server) handleReconfigure(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	s.svc.Reconfigure(req.Agent, req.Model, req.Effort)
+	s.as(r).Reconfigure(req.Agent, req.Model, req.Effort)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -263,7 +239,7 @@ func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	writeJSON(w, agentResponse{Error: errText(s.svc.Compact(req.Agent))})
+	writeJSON(w, agentResponse{Error: errText(s.as(r).Compact(req.Agent))})
 }
 
 func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
@@ -271,7 +247,7 @@ func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	writeJSON(w, agentResponse{Error: errText(s.svc.ClearSession(req.Agent))})
+	writeJSON(w, agentResponse{Error: errText(s.as(r).ClearSession(req.Agent))})
 }
 
 func (s *Server) handleConsult(w http.ResponseWriter, r *http.Request) {
@@ -279,11 +255,7 @@ func (s *Server) handleConsult(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if s.svc.Consult == nil {
-		writeJSON(w, consultResponse{Error: "consult unavailable"})
-		return
-	}
-	id, err := s.svc.Consult(req.Target, req.Family)
+	id, err := s.as(r).ConsultAs(req.Target, req.Family)
 	resp := consultResponse{ID: id}
 	if err != nil {
 		resp.Error = err.Error()
@@ -296,13 +268,14 @@ func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if s.svc.CloseConsult != nil {
-		s.svc.CloseConsult(req.ID)
-	}
+	s.as(r).CloseConsultAs(req.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
+	if !s.require(w, r, PermEnroll, "") {
+		return
+	}
 	if s.svc.NewToken == nil {
 		http.Error(w, "no control API", http.StatusNotFound)
 		return

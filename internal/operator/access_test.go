@@ -55,11 +55,11 @@ func TestInviteInstallsRevocableCert(t *testing.T) {
 	api := operator.NewAPIClient(ts.URL, "sekret", plain)
 
 	// Without TLS on core's own CA, there's nothing to hand out.
-	if _, err := api.InviteOperator("alice", 0); err == nil || !strings.Contains(err.Error(), "--tls-auto") {
+	if _, err := api.InviteOperator(operator.InviteRequest{Name: "alice"}); err == nil || !strings.Contains(err.Error(), "--tls-auto") {
 		t.Fatalf("invite without invites enabled: err = %v", err)
 	}
 	access.EnableInvites(ca, ts.URL)
-	inv, err := api.InviteOperator("alice", time.Hour)
+	inv, err := api.InviteOperator(operator.InviteRequest{Name: "alice", Expires: "1h"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestInviteExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 	ca, _ := control.EnsureCA(dir)
-	token, _, err := reg.Invite("bob", time.Millisecond)
+	token, _, err := reg.Invite("bob", time.Millisecond, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestInviteCertSeenAfterCertlessSession(t *testing.T) {
 	ts.StartTLS()
 	defer ts.Close()
 	access.EnableInvites(ca, ts.URL)
-	token, _, err := reg.Invite("chris", time.Hour)
+	token, _, err := reg.Invite("chris", time.Hour, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -169,7 +169,7 @@ func TestOwnedProjectRuntime(t *testing.T) {
 	if rt.svc.Commit == nil {
 		t.Fatal("no operator commit for an owned project")
 	}
-	_, err = rt.svc.Commit("x")
+	_, err = rt.svc.Commit("x", "owner")
 	if err == nil || !strings.Contains(err.Error(), "laptop, which is offline") {
 		t.Fatalf("commit with the owner offline err = %v", err)
 	}

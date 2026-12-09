@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"avairy/internal/control"
 	"avairy/internal/journal"
 	"avairy/internal/project"
 )
@@ -51,7 +52,13 @@ func (s *Services) ListProjects() ([]project.Meta, error) {
 	if s.Projects == nil {
 		return nil, ErrNoProjects
 	}
-	return s.Projects.List(), nil
+	var out []project.Meta
+	for _, m := range s.Projects.List() {
+		if s.can(PermView, m.ID) {
+			out = append(out, m) // only the projects this principal can see
+		}
+	}
+	return out, nil
 }
 
 // CreateProject registers a new project per spec (init / clone / adopt a subfolder / adopt an
@@ -172,7 +179,7 @@ func (s *Services) DetachProject(id, agentID string) error {
 
 // journalProject records a lifecycle event so it shows up in the consoles and the audit trail.
 func (s *Services) journalProject(event string, m project.Meta, changed map[string]any) {
-	rec := map[string]any{"event": event, "project": m.ID}
+	rec := map[string]any{"event": event, "project": m.ID, "by": s.who().Name}
 	if m.Name != "" {
 		rec["name"] = m.Name
 	}
@@ -197,15 +204,25 @@ func (s *Services) notifyProject(event string, m project.Meta) {
 // --- HTTP ---
 
 func (s *Server) registerProjectRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET "+PathProjects, s.auth(s.handleListProjects))
+	mux.HandleFunc("GET "+PathProjects, s.auth(s.handleListProjects)) // filtered to what the caller can view
 	mux.HandleFunc("POST "+PathProjects, s.auth(s.handleCreateProject))
-	mux.HandleFunc("PATCH "+PathProjects+"/{id}", s.auth(s.handleUpdateProject))
-	mux.HandleFunc("POST "+PathProjects+"/{id}/archive", s.auth(s.handleArchiveProject))
-	mux.HandleFunc("POST "+PathProjects+"/{id}/unarchive", s.auth(s.handleUnarchiveProject))
-	mux.HandleFunc("DELETE "+PathProjects+"/{id}", s.auth(s.handleDeleteProject))
-	mux.HandleFunc("GET "+PathProjects+"/{id}/export", s.auth(s.handleExport))
-	mux.HandleFunc("POST "+PathProjects+"/{id}/attach", s.auth(s.handleAttach))
-	mux.HandleFunc("POST "+PathProjects+"/{id}/detach", s.auth(s.handleDetach))
+	mux.HandleFunc("PATCH "+PathProjects+"/{id}", s.onProject(PermManage, s.handleUpdateProject))
+	mux.HandleFunc("POST "+PathProjects+"/{id}/archive", s.onProject(PermManage, s.handleArchiveProject))
+	mux.HandleFunc("POST "+PathProjects+"/{id}/unarchive", s.onProject(PermManage, s.handleUnarchiveProject))
+	mux.HandleFunc("DELETE "+PathProjects+"/{id}", s.onProject(PermManage, s.handleDeleteProject))
+	mux.HandleFunc("GET "+PathProjects+"/{id}/export", s.onProject(PermManage, s.handleExport))
+	mux.HandleFunc("POST "+PathProjects+"/{id}/attach", s.onProject(PermAttach, s.handleAttach))
+	mux.HandleFunc("POST "+PathProjects+"/{id}/detach", s.onProject(PermAttach, s.handleDetach))
+}
+
+// onProject authenticates a request and requires perm in the project named by its {id}.
+func (s *Server) onProject(perm Perm, h http.HandlerFunc) http.HandlerFunc {
+	return s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if !s.require(w, r, perm, r.PathValue("id")) {
+			return
+		}
+		h(w, r)
+	})
 }
 
 // handleExport streams the project archive. Errors before the first byte become a status; a
@@ -222,7 +239,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Content-Disposition", "attachment; filename="+id+".tar.gz")
-	_ = s.svc.ExportProject(r.Context(), id, w)
+	_ = s.as(r).ExportProject(r.Context(), id, w)
 }
 
 // attachRequest names the node agent to attach/detach.
@@ -235,7 +252,7 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if err := s.svc.AttachProject(r.PathValue("id"), req.Agent); err != nil {
+	if err := s.as(r).AttachProject(r.PathValue("id"), req.Agent); err != nil {
 		writeProjectError(w, err)
 		return
 	}
@@ -247,15 +264,15 @@ func (s *Server) handleDetach(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if err := s.svc.DetachProject(r.PathValue("id"), req.Agent); err != nil {
+	if err := s.as(r).DetachProject(r.PathValue("id"), req.Agent); err != nil {
 		writeProjectError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleListProjects(w http.ResponseWriter, _ *http.Request) {
-	list, err := s.svc.ListProjects()
+func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	list, err := s.as(r).ListProjects()
 	if err != nil {
 		writeProjectError(w, err)
 		return
@@ -268,10 +285,18 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &spec) {
 		return
 	}
-	m, err := s.svc.CreateProject(r.Context(), spec)
+	if !s.require(w, r, PermCreate, "") {
+		return
+	}
+	svc := s.as(r)
+	m, err := svc.CreateProject(r.Context(), spec)
 	if err != nil {
 		writeProjectError(w, err)
 		return
+	}
+	// Whoever creates a project runs it: admin there, unless their default role already is.
+	if p := svc.who(); !s.svc.Access.Can(p, PermManage, m.ID) && s.svc.Access != nil && s.svc.Access.Registry != nil {
+		_ = s.svc.Access.Registry.Grant(p.Name, m.ID, control.RoleAdmin)
 	}
 	writeJSON(w, m)
 }
@@ -281,7 +306,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &p) {
 		return
 	}
-	m, err := s.svc.UpdateProject(r.PathValue("id"), p)
+	m, err := s.as(r).UpdateProject(r.PathValue("id"), p)
 	if err != nil {
 		writeProjectError(w, err)
 		return
@@ -290,7 +315,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleArchiveProject(w http.ResponseWriter, r *http.Request) {
-	m, err := s.svc.ArchiveProject(r.PathValue("id"))
+	m, err := s.as(r).ArchiveProject(r.PathValue("id"))
 	if err != nil {
 		writeProjectError(w, err)
 		return
@@ -299,7 +324,7 @@ func (s *Server) handleArchiveProject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUnarchiveProject(w http.ResponseWriter, r *http.Request) {
-	m, err := s.svc.UnarchiveProject(r.PathValue("id"))
+	m, err := s.as(r).UnarchiveProject(r.PathValue("id"))
 	if err != nil {
 		writeProjectError(w, err)
 		return
@@ -310,7 +335,7 @@ func (s *Server) handleUnarchiveProject(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 	purge, _ := strconv.ParseBool(r.URL.Query().Get("purge"))
 	force, _ := strconv.ParseBool(r.URL.Query().Get("force"))
-	if err := s.svc.DeleteProject(r.PathValue("id"), purge, force); err != nil {
+	if err := s.as(r).DeleteProject(r.PathValue("id"), purge, force); err != nil {
 		writeProjectError(w, err)
 		return
 	}

@@ -479,7 +479,7 @@ func serveControlAPI(d controlDeps) {
 // operator's Conflicts view. If the dir is a git repo it also wires history/commit/bundle over the
 // bus. Returns the operator /commit and repo-bundle hooks (nil when there's no repo) and a cleanup
 // to run at exit.
-func setupSeedWorkspace(ctx context.Context, mcpSrv *mcp.Server, hub *workspace.Hub, dir string, conflicts *control.Conflicts, approvals *control.Approvals, jrnl journal.Log) (commitFn func(string) (string, error), bundleFn func(context.Context, []string) ([]byte, error), cleanup func()) {
+func setupSeedWorkspace(ctx context.Context, mcpSrv *mcp.Server, hub *workspace.Hub, dir string, conflicts *control.Conflicts, approvals *control.Approvals, jrnl journal.Log) (commitFn func(message, by string) (string, error), bundleFn func(context.Context, []string) ([]byte, error), cleanup func()) {
 	cleanup = func() {}
 	seed := workspace.NewNodeView("core")
 	seed.ResumeFromHub(hub, dir) // adopt restored versions; don't re-conflict/delete
@@ -537,10 +537,10 @@ func setupSeedWorkspace(ctx context.Context, mcpSrv *mcp.Server, hub *workspace.
 	} else {
 		mcpSrv.EnableGit(repo, gitApprover(approvals))
 		cleanup = func() { repo.PruneWorktrees(context.Background()) } // disposable scratch checkouts
-		commitFn = func(message string) (string, error) {
+		commitFn = func(message, by string) (string, error) {
 			hash, cerr := repo.Commit(context.Background(), nil, message)
 			if cerr == nil {
-				jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "git_commit", "hash": hash, "message": message})
+				jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "git_commit", "hash": hash, "message": message, "by": by})
 			}
 			return hash, cerr
 		}
@@ -826,13 +826,13 @@ type consultMgr struct {
 
 // Open spawns an ephemeral consult agent and returns its bus id. target "" / "core" runs it on core;
 // otherwise it runs on that node (for OS-specific feedback). family overrides the default family.
-func (cm *consultMgr) Open(target, family string) (string, error) {
+func (cm *consultMgr) Open(target, family, by string) (string, error) {
 	fam := family
 	if fam == "" {
 		fam = cm.family
 	}
 	if target != "" && target != "core" {
-		return cm.openOnNode(target, fam)
+		return cm.openOnNode(target, fam, by)
 	}
 	id := cm.assignID("consult-core" + cm.scope)
 	cctx, cancel := context.WithCancel(cm.ctx)
@@ -848,13 +848,13 @@ func (cm *consultMgr) Open(target, family string) (string, error) {
 	cm.mu.Unlock()
 	// Journal it (not a TUI-local line) so both the TUI and the web console show it, and it's
 	// audited. Registration already happened above, so the roster reflects it when this record lands.
-	cm.jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "consult_opened", "id": id})
+	cm.jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "consult_opened", "id": id, "by": by})
 	return id, nil
 }
 
 // openOnNode registers the consult on the bus and queues an open command for the node, which spawns
 // it (with that OS/filesystem) and wires it to the bus on its next heartbeat (#24).
-func (cm *consultMgr) openOnNode(node, family string) (string, error) {
+func (cm *consultMgr) openOnNode(node, family, by string) (string, error) {
 	if cm.ch == nil {
 		return "", fmt.Errorf("node-targeted consults need the control API (--advertise)")
 	}
@@ -867,13 +867,13 @@ func (cm *consultMgr) openOnNode(node, family string) (string, error) {
 	cm.mu.Lock()
 	cm.node[id] = node
 	cm.mu.Unlock()
-	cm.jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "consult_opened", "id": id, "node": node})
+	cm.jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "consult_opened", "id": id, "node": node, "by": by})
 	return id, nil
 }
 
 // Close tears down a consult (local: cancel the session; node: queue a close command) and drops it
 // from the bus. Reports whether it existed.
-func (cm *consultMgr) Close(id string) bool {
+func (cm *consultMgr) Close(id, by string) bool {
 	cm.mu.Lock()
 	cancel := cm.cancel[id]
 	node := cm.node[id]
@@ -890,7 +890,7 @@ func (cm *consultMgr) Close(id string) bool {
 		return false
 	}
 	cm.mcpSrv.Unregister(id)
-	cm.jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "consult_closed", "id": id})
+	cm.jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "consult_closed", "id": id, "by": by})
 	return true
 }
 

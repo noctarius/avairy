@@ -158,11 +158,11 @@ func TestOperatorConsultRoundTrip(t *testing.T) {
 	rc := make(chan [3]string, 1)
 	svc := &operator.Services{
 		Journal: j, Bus: bus.New(j), Approvals: control.NewApprovals(0), Conflicts: control.NewConflicts(),
-		Consult: func(target, family string) (string, error) {
+		Consult: func(target, family, _ string) (string, error) {
 			gotTarget, gotFamily = target, family
 			return "consult-" + nonEmpty(target, "core"), nil
 		},
-		CloseConsult:     func(id string) bool { closed = id; return true },
+		CloseConsult:     func(id, _ string) bool { closed = id; return true },
 		ReconfigureAgent: func(agent, model, effort string) { rc <- [3]string{agent, model, effort} },
 	}
 	ts := httptest.NewServer(operator.NewServer(svc, "sekret", false).Handler())

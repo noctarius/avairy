@@ -21,9 +21,12 @@ import (
 // so the action logic — injection, approvals, conflict delegation, commits — lives in one place.
 type Services struct {
 	Journal journal.Log
-	// Access is core's operator-cert registry (invites, revocation); shared by every project. nil →
-	// any CA-signed operator cert is accepted and there are no invite routes.
+	// Access is core's operator-cert registry (invites, revocation, roles); shared by every project.
+	// nil → any CA-signed operator cert has full access and there are no invite routes.
 	Access *Access
+	// Principal is who these services act for: the server sets it per request (actions are
+	// attributed to them, views filtered); zero → the owner (the in-process TUI).
+	Principal Principal
 	// JournalIndex is the queryable SQLite projection for history search / cold-archive lookup. nil
 	// when the index failed to open (search disabled; the journal itself is unaffected).
 	JournalIndex *index.Index
@@ -33,17 +36,17 @@ type Services struct {
 	Approvals    ApprovalBroker
 	Conflicts    *control.Conflicts
 	Bus          *bus.Bus
-	Commit       func(string) (string, error) // nil when core has no git repo
-	Control      func() *ControlState         // nil when not serving the control API
-	NewToken     func() string                // rotate the enrollment token; nil when no control API
+	Commit       func(message, by string) (string, error) // nil when core has no git repo
+	Control      func() *ControlState                     // nil when not serving the control API
+	NewToken     func() string                            // rotate the enrollment token; nil when no control API
 	// NodeDirective delivers the operator's verdict on a node's held startup conflict (#21) back to
 	// that node (resync/resolve). nil when there's no control API.
 	NodeDirective func(nodeID, decision string)
 	// Consult / CloseConsult spawn and tear down operator-requested ephemeral consult agents (#24):
 	// Consult returns the new agent's bus id; CloseConsult reports whether one was torn down. nil
 	// disables the feature.
-	Consult      func(target, family string) (string, error)
-	CloseConsult func(id string) bool
+	Consult      func(target, family, by string) (string, error)
+	CloseConsult func(id, by string) bool
 	// ReconfigureAgent changes a running agent's model/effort (applied live where the family supports
 	// it, else on the next idle boundary). nil disables the feature.
 	ReconfigureAgent func(agentID, model, effort string)
@@ -85,7 +88,48 @@ type Services struct {
 // fleet-wide view over every running project's broker.
 type ApprovalBroker interface {
 	Pending() []control.Approval
-	Resolve(id, decision string) bool
+	ResolveBy(id, decision, by string) bool
+}
+
+// who is the principal these services act for.
+func (s *Services) who() Principal {
+	if s.Principal.Name == "" {
+		return ownerPrincipal
+	}
+	return s.Principal
+}
+
+// can reports whether the principal may do perm in project ("" → this services' project).
+func (s *Services) can(perm Perm, project string) bool {
+	if project == "" {
+		project = s.Project
+	}
+	return s.Access.Can(s.who(), perm, project)
+}
+
+// human publishes a message from the operator, attributed to the principal.
+func (s *Services) human(m bus.Message) bus.Message {
+	m.From, m.By = bus.SenderHuman, s.who().Name
+	return s.Bus.Send(m)
+}
+
+// visible reports whether a journal record may be shown to the principal: records about another
+// project (approvals are journaled into every project) need view there.
+func (s *Services) visible(rec journal.Record) bool {
+	m, ok := rec.Data.(map[string]any)
+	if !ok {
+		return true
+	}
+	proj, _ := m["project"].(string)
+	return proj == "" || proj == s.Project || s.can(PermView, proj)
+}
+
+// ApprovalProject is the project an approval id belongs to (fleet ids are "<project>/<id>").
+func (s *Services) ApprovalProject(id string) string {
+	if p, _, ok := strings.Cut(id, "/"); ok {
+		return p
+	}
+	return s.Project
 }
 
 // Inject publishes a human message: target "" broadcasts, else it's an agent id. A leading "@<id> "
@@ -96,7 +140,7 @@ func (s *Services) Inject(target, body string) {
 	if mention, rest := splitAddressedMention(body); mention != "" && rest != "" {
 		target, body = mention, rest
 	}
-	s.Bus.Publish("human", addrOf(target), body, agent.DeliverySteer)
+	s.human(bus.Message{To: addrOf(target), Body: body, Delivery: agent.DeliverySteer})
 }
 
 // splitAddressedMention extracts a leading "@<id> " address from a message, but ONLY when there's a
@@ -115,7 +159,9 @@ func splitAddressedMention(s string) (mention, rest string) {
 }
 
 // Interrupt stops whatever agents are running (broadcast interrupt).
-func (s *Services) Interrupt() { s.Bus.Interrupt("human", bus.Broadcast()) }
+func (s *Services) Interrupt() {
+	s.human(bus.Message{To: bus.Broadcast(), Body: "⎋ stop", Delivery: agent.DeliveryInterrupt, Interrupt: true})
+}
 
 // Reaction kinds an operator attaches to an agent message (the quick-feedback control).
 const (
@@ -140,17 +186,17 @@ func (s *Services) React(seq uint64, kind string) {
 		return // unknown seq, not an agent message, or too old to react to
 	}
 	s.Journal.Append(journal.KindSystem, "human", map[string]any{
-		"event": "reaction", "seq": seq, "kind": kind, "agent": agentID,
+		"event": "reaction", "seq": seq, "kind": kind, "agent": agentID, "by": s.who().Name,
 	})
 	to := bus.Agent(agentID)
 	switch kind {
 	case ReactUp:
-		s.Bus.PublishContext("human", to, "👍 the operator approved this step: \""+snippet+"\"")
+		s.human(bus.Message{To: to, Body: "👍 the operator approved this step: \"" + snippet + "\"", Delivery: agent.DeliverySteer, NoWake: true})
 	case ReactDown:
-		s.Bus.PublishContext("human", to, "👎 the operator flagged this step as off-track: \""+snippet+"\" — reconsider it on your next step (no need to stop now).")
+		s.human(bus.Message{To: to, Body: "👎 the operator flagged this step as off-track: \"" + snippet + "\" — reconsider it on your next step (no need to stop now).", Delivery: agent.DeliverySteer, NoWake: true})
 	case ReactReject:
-		s.Bus.Interrupt("human", to)
-		s.Bus.Publish("human", to, "✗ the operator REJECTED this step: \""+snippet+"\". Stop this approach now and reconsider before continuing.", agent.DeliverySteer)
+		s.human(bus.Message{To: to, Body: "⎋ stop", Delivery: agent.DeliveryInterrupt, Interrupt: true})
+		s.human(bus.Message{To: to, Body: "✗ the operator REJECTED this step: \"" + snippet + "\". Stop this approach now and reconsider before continuing.", Delivery: agent.DeliverySteer})
 	}
 }
 
@@ -205,12 +251,14 @@ func snip(s string) string {
 }
 
 // ResolveApproval delivers the operator's verdict on a gated action to the waiting agent.
-func (s *Services) ResolveApproval(id, decision string) { s.Approvals.Resolve(id, decision) }
+func (s *Services) ResolveApproval(id, decision string) {
+	s.Approvals.ResolveBy(id, decision, s.who().Name)
+}
 
 // ResolveConflict clears an owner-less conflict; on "delegate" it steers the chosen agent to fix
 // the markers (target "" / "broadcast" → broadcast the request).
 func (s *Services) ResolveConflict(id, decision, target string) {
-	oc, ok := s.Conflicts.Resolve(id, decision)
+	oc, ok := s.Conflicts.ResolveBy(id, decision, s.who().Name)
 	if !ok {
 		return
 	}
@@ -224,7 +272,28 @@ func (s *Services) ResolveConflict(id, decision, target string) {
 	if decision != control.ConflictDelegate {
 		return // seed "mine": the operator edits the marked file; the next seed sync picks it up
 	}
-	s.Bus.Publish("human", addrOf(target), delegateBody(oc), agent.DeliverySteer)
+	s.human(bus.Message{To: addrOf(target), Body: delegateBody(oc), Delivery: agent.DeliverySteer})
+}
+
+// CommitAs makes an operator commit attributed to the principal.
+func (s *Services) CommitAs(message string) (string, error) {
+	if s.Commit == nil {
+		return "", errors.New("core has no git repo")
+	}
+	return s.Commit(message, s.who().Name)
+}
+
+// ConsultAs opens a consult agent for the principal.
+func (s *Services) ConsultAs(target, family string) (string, error) {
+	if s.Consult == nil {
+		return "", errors.New("consult unavailable")
+	}
+	return s.Consult(target, family, s.who().Name)
+}
+
+// CloseConsultAs tears down a consult agent for the principal.
+func (s *Services) CloseConsultAs(id string) bool {
+	return s.CloseConsult != nil && s.CloseConsult(id, s.who().Name)
 }
 
 // Reconfigure changes a running agent's model/effort, if the feature is wired.
@@ -306,8 +375,20 @@ func commonPrefix(a, b string) string {
 // state assembles the snapshot the client reads while rendering.
 func (s *Services) state() State {
 	st := State{Roster: callOrNil(s.Roster), Project: s.Project}
+	p := s.who()
+	st.Me = &Me{Name: p.Name, Owner: p.Owner, Perms: s.Access.Perms(p, s.Project)}
 	if s.AgentProjects != nil {
-		st.AgentProjects = s.AgentProjects()
+		// Only name the projects this principal can see.
+		st.AgentProjects = map[string][]string{}
+		for agentID, ps := range s.AgentProjects() {
+			var vis []string
+			for _, proj := range ps {
+				if s.can(PermView, proj) {
+					vis = append(vis, proj)
+				}
+			}
+			st.AgentProjects[agentID] = vis
+		}
 	}
 	if s.Tasks != nil {
 		st.Tasks = s.Tasks()
@@ -316,13 +397,26 @@ func (s *Services) state() State {
 		st.Notes = s.Notes()
 	}
 	for _, p := range s.Approvals.Pending() {
+		if !s.can(PermView, p.Project) {
+			continue // another project's request, one this principal can't see
+		}
 		st.Approvals = append(st.Approvals, ApprovalItem{ID: p.ID, AgentID: p.AgentID, Kind: p.Kind, Summary: p.Summary, Reason: p.Reason, Diff: p.Diff})
 	}
 	for _, c := range s.Conflicts.Pending() {
 		st.Conflicts = append(st.Conflicts, ConflictItem{ID: c.ID, Path: c.Path, HubVersion: c.HubVersion, Source: c.Source, Detail: c.Detail})
 	}
 	if s.Control != nil {
-		st.Control = s.Control()
+		if cs := s.Control(); cs != nil {
+			c := *cs
+			if !s.can(PermEnroll, "") {
+				c.Token, c.JoinFile = "", ""
+			}
+			if !p.Owner {
+				// These carry the operator token: the owner's credential, never handed to a cert user.
+				c.WebURL, c.OperatorJoin = "", ""
+			}
+			st.Control = &c
+		}
 	}
 	if s.AgentConfigs != nil {
 		for _, c := range s.AgentConfigs() {
@@ -347,19 +441,21 @@ func (s *Services) Deps() tui.Deps {
 		React:           s.React,
 		ResolveApproval: s.ResolveApproval,
 		ResolveConflict: s.ResolveConflict,
-		Consult:         s.Consult,
-		CloseConsult:    s.CloseConsult,
+		Consult:         s.ConsultAs,
+		CloseConsult:    s.CloseConsultAs,
 		Reconfigure:     s.Reconfigure,
 		Configs:         s.AgentConfigs,
 		Project:         s.Project,
 		AgentProjects:   s.AgentProjects,
 		Compact:         s.Compact,
 		ClearSession:    s.ClearSession,
-		Commit:          s.Commit,
 		PendingApprovals: func() []tui.ApprovalItem {
 			ps := s.Approvals.Pending()
 			out := make([]tui.ApprovalItem, 0, len(ps))
 			for _, p := range ps {
+				if !s.can(PermView, p.Project) {
+					continue
+				}
 				out = append(out, tui.ApprovalItem{ID: p.ID, AgentID: p.AgentID, Kind: p.Kind, Summary: p.Summary, Reason: p.Reason, Diff: p.Diff})
 			}
 			return out
@@ -372,6 +468,15 @@ func (s *Services) Deps() tui.Deps {
 			}
 			return out
 		},
+	}
+	if s.Commit != nil {
+		d.Commit = s.CommitAs
+	}
+	if s.Consult == nil {
+		d.Consult = nil
+	}
+	if s.CloseConsult == nil {
+		d.CloseConsult = nil
 	}
 	if s.Control != nil {
 		if cs := s.Control(); cs != nil {

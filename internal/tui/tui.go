@@ -1253,7 +1253,11 @@ func (m *Model) apply(rec journal.Record) {
 			if msg.Interrupt || msg.NoWake {
 				return // control / context-only reaction delivery — not shown in the transcript
 			}
-			header := m.authorLabel(msg.From) + helpStyle.Render(" → "+addrStr(msg.To))
+			author := msg.From
+			if msg.From == bus.SenderHuman && msg.By != "" && msg.By != "owner" {
+				author = msg.By // another operator (a cert user) on a shared core
+			}
+			header := m.authorLabel(author) + helpStyle.Render(" → "+addrStr(msg.To))
 			e := convEntry{header: header, md: msg.Body, mdW: m.width,
 				text: header + "\n" + m.highlightMentions(m.markdown(msg.Body)), seq: rec.Seq}
 			if msg.From != "human" && msg.From != "facilitator" {

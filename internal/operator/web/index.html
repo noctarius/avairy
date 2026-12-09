@@ -722,6 +722,15 @@
         font-weight: 700;
         padding: 1px 6px;
       }
+      /* permissions (state.me): controls this console may not use are hidden */
+      body.no-message .composer,
+      body.no-message .react,
+      body.no-approve #approvals .acts,
+      body.no-resolve #conflicts .acts,
+      body.no-configure .gear,
+      body.no-create .ptab.add {
+        display: none !important;
+      }
       /* project tabs in the header: one per active project, plus "+" to create one */
       .ptabs {
         display: flex;
@@ -808,6 +817,7 @@
         <span class="sub">operator console</span>
         <nav class="ptabs" id="projectTabs" title="projects this core runs"></nav>
         <span class="spacer"></span>
+        <span class="pill" id="me" style="display: none"></span>
         <span class="pill" id="cost">$0.00</span>
         <span class="pill tok" id="token" title="click to copy enroll token" style="display: none"></span>
         <span class="pill"><span class="dot" id="conn"></span><span id="connTxt">connecting…</span></span>
@@ -929,6 +939,27 @@
       const openConflicts = new Set(); // conflict ids whose overview is expanded (survives re-render)
       const agentProjects = {}; // node agent id -> every project it works in
       let currentProject = project; // core's answer (names the primary when the URL doesn't)
+      let myName = ""; // who this console acts as (state.me.name)
+      // byWho prefixes a system line with the operator who did it, unless it was this console.
+      const byWho = (by) => (by && by !== myName ? by + " " : "");
+      // applyMe hides the controls this console's permissions don't cover (state.me).
+      function applyMe(me) {
+        if (!me) return;
+        myName = me.name;
+        const has = new Set(me.perms || []);
+        const flags = {
+          "no-message": !has.has("message"),
+          "no-approve": !has.has("approve"),
+          "no-resolve": !has.has("resolve"),
+          "no-configure": !has.has("agents.configure"),
+          "no-create": !has.has("projects.create"),
+        };
+        for (const [k, v] of Object.entries(flags)) document.body.classList.toggle(k, v);
+        const pill = $("me");
+        pill.style.display = "";
+        pill.textContent = me.name + (has.has("message") ? "" : " · read-only");
+        pill.title = "signed in as " + me.name + " — " + (me.perms || []).join(", ");
+      }
       let cost = 0;
       const $ = (id) => document.getElementById(id);
 
@@ -1279,14 +1310,16 @@
       // buildBubble/buildSys construct a transcript row and return it (with the inner .msg element for
       // bubbles) WITHOUT touching the DOM or the scroll — mounting is the caller's job (appendLive /
       // renderTail / loadOlder), so rows can be built off-screen and materialized on demand.
-      function buildBubble(author, to, text, cls, md) {
+      function buildBubble(author, to, text, cls, md, by) {
         const row = document.createElement("div");
         row.className = "row " + (cls || "");
-        const me = author === "human";
+        // An operator message is "you" when this console sent it; another operator's shows their name.
+        const human = author === "human";
+        const me = human && (!by || by === myName);
         if (me) row.classList.add("me");
         const m = document.createElement("div");
         m.className = "msg" + (md ? " md" : "");
-        const label = me ? "you" : author;
+        const label = me ? "you" : human ? by : author;
         if (label) {
           const w = document.createElement("div");
           w.className = "who";
@@ -1620,7 +1653,7 @@
         switch (rec.kind) {
           case "message":
             if (d.Interrupt || d.NoWake) return null; // NoWake = context-only delivery, not a bubble
-            built = buildBubble(d.From, addrStr(d.To), d.Body, "", true);
+            built = buildBubble(d.From, addrStr(d.To), d.Body, "", true, d.By);
             if (d.From && d.From !== "human" && d.From !== "facilitator") {
               agent = d.From;
               reactable = true;
@@ -1752,10 +1785,18 @@
             rec._sys = `conflict on ${d.path} needs resolution`;
             break;
           case "consult_opened":
-            if (d.id) rec._sys = `opened ${d.id} (ephemeral) — @${d.id} to talk · /end ${d.id}`;
+            if (d.id) rec._sys = `${byWho(d.by)}opened ${d.id} (ephemeral) — @${d.id} to talk · /end ${d.id}`;
             break;
           case "consult_closed":
-            if (d.id) rec._sys = `closed ${d.id} — gone`;
+            if (d.id) rec._sys = `${byWho(d.by)}closed ${d.id} — gone`;
+            break;
+          case "approval_resolved":
+            // Another operator's ruling is worth a line; your own is already visible to you.
+            if (d.by && d.by !== myName && d.decision !== "timeout")
+              rec._sys = `${d.by} ruled ${d.decision} on ${actor}'s ${d.kind}${d.project ? " [" + d.project + "]" : ""}: ${d.summary || ""}`;
+            break;
+          case "git_commit":
+            if (d.hash) rec._sys = `${byWho(d.by)}committed ${String(d.hash).slice(0, 8)} — ${d.message || ""}`;
             break;
           case "response_claimed":
             if (d.thread) rec._sys = `✋ ${actor} claimed the team request ${d.thread} — others stand down`;
@@ -2005,6 +2046,7 @@
         });
         configs.clear();
         (st.configs || []).forEach((c) => configs.set(c.agent, c));
+        applyMe(st.me);
         if (st.project && st.project !== currentProject) {
           currentProject = st.project;
           loadProjects(); // highlight the primary's tab when the URL didn't name a project

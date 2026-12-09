@@ -32,6 +32,7 @@ type OperatorConflict struct {
 	Source     string    `json:"source"` // "seed" | "git"
 	Detail     string    `json:"detail,omitempty"`
 	At         time.Time `json:"-"`
+	By         string    `json:"by,omitempty"` // who resolved it (on the conflict OnResolve receives)
 }
 
 // Conflicts is the operator-facing conflict registry. It's a notification board, not a blocking
@@ -93,6 +94,11 @@ func (c *Conflicts) Pending() []OperatorConflict {
 // still pending). The caller acts on the decision (delegate → publish to an agent; mine → nothing,
 // the operator edits the marked file and the next sync picks it up).
 func (c *Conflicts) Resolve(id, decision string) (OperatorConflict, bool) {
+	return c.ResolveBy(id, decision, "")
+}
+
+// ResolveBy is Resolve recording which operator decided.
+func (c *Conflicts) ResolveBy(id, decision, by string) (OperatorConflict, bool) {
 	c.mu.Lock()
 	oc, ok := c.pending[id]
 	if !ok {
@@ -100,6 +106,7 @@ func (c *Conflicts) Resolve(id, decision string) (OperatorConflict, bool) {
 		return OperatorConflict{}, false
 	}
 	resolved := *oc
+	resolved.By = by
 	delete(c.pending, id)
 	delete(c.byPath, oc.Path)
 	c.mu.Unlock()

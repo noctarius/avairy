@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -85,12 +87,18 @@ func inviteCommand() *cli.Command {
 		Flags: append(operatorConnFlags(),
 			&cli.StringFlag{Name: "name", Required: true, Usage: "operator identity the certificate carries (e.g. alice-laptop)"},
 			&cli.DurationFlag{Name: "expires", Value: operator.DefaultInviteTTL, Usage: "how long the link stays open"},
+			&cli.StringFlag{Name: "role", Usage: "default role: none, viewer, operator or admin (default: operator for a new user; an existing user keeps theirs)"},
+			&cli.StringSliceFlag{Name: "grant", Usage: "role in one project, as <project>=<role> (repeatable); overrides --role there"},
 			&cli.StringFlag{Name: "advertise", Usage: "core isn't running: host the link points at (core's --advertise)"},
 			&cli.StringFlag{Name: "advertise-port", Value: defaultPort, Usage: "core isn't running: port the link points at"},
 		),
 		Action: func(_ context.Context, cmd *cli.Command) error {
 			return withAccess(cmd, offlineInviteBase(cmd), func(a operator.AccessAPI) error {
-				res, err := a.InviteOperator(cmd.String("name"), cmd.Duration("expires"))
+				grants, err := parseGrants(cmd.StringSlice("grant"))
+				if err != nil {
+					return err
+				}
+				res, err := a.InviteOperator(operator.InviteRequest{Name: cmd.String("name"), Expires: cmd.Duration("expires").String(), Role: cmd.String("role"), Grants: grants})
 				if _, local := a.(*operator.Access); local && errors.Is(err, operator.ErrInvitesOff) {
 					return errors.New("no core is running in this workspace — start it (`avairy core run --tls-auto --advertise <host> …`) and invite again, or pass --advertise <host> to create the link now")
 				}
@@ -116,6 +124,42 @@ func operatorsCommand() *cli.Command {
 				Flags: operatorConnFlags(),
 				Action: func(_ context.Context, cmd *cli.Command) error {
 					return withAccess(cmd, "", listOperators)
+				},
+			},
+			{
+				Name: "role", Usage: "set a user's default role (none, viewer, operator, admin)", ArgsUsage: "<name> <role>",
+				Flags: operatorConnFlags(),
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					if cmd.Args().Len() != 2 {
+						return fmt.Errorf("expected <name> <role>")
+					}
+					return withAccess(cmd, "", func(a operator.AccessAPI) error {
+						return a.SetOperatorRole(cmd.Args().Get(0), cmd.Args().Get(1))
+					})
+				},
+			},
+			{
+				Name: "grant", Usage: "set a user's role in one project (overrides their default there)", ArgsUsage: "<name> <project> <role>",
+				Flags: operatorConnFlags(),
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					if cmd.Args().Len() != 3 {
+						return fmt.Errorf("expected <name> <project> <role>")
+					}
+					return withAccess(cmd, "", func(a operator.AccessAPI) error {
+						return a.GrantOperator(cmd.Args().Get(0), cmd.Args().Get(1), cmd.Args().Get(2))
+					})
+				},
+			},
+			{
+				Name: "ungrant", Usage: "drop a user's role in one project (back to their default)", ArgsUsage: "<name> <project>",
+				Flags: operatorConnFlags(),
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					if cmd.Args().Len() != 2 {
+						return fmt.Errorf("expected <name> <project>")
+					}
+					return withAccess(cmd, "", func(a operator.AccessAPI) error {
+						return a.GrantOperator(cmd.Args().Get(0), cmd.Args().Get(1), "")
+					})
 				},
 			},
 			{
@@ -157,6 +201,18 @@ func listOperators(a operator.AccessAPI) error {
 		return t.Local().Format("2006-01-02 15:04")
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "USERS")
+	fmt.Fprintln(tw, "NAME\tROLE\tPROJECTS")
+	names := make([]string, 0, len(l.Users))
+	for n := range l.Users {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		u := l.Users[n]
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", n, u.Role, formatGrants(u.Projects))
+	}
+	fmt.Fprintln(tw, "\t\t")
 	fmt.Fprintln(tw, "CERTIFICATES")
 	fmt.Fprintln(tw, "NAME\tSERIAL\tSOURCE\tSTATE\tCREATED\tEXPIRES\tLAST SEEN")
 	for _, c := range l.Certs {
@@ -171,11 +227,46 @@ func listOperators(a operator.AccessAPI) error {
 	}
 	fmt.Fprintln(tw, "\t\t\t\t\t\t")
 	fmt.Fprintln(tw, "INVITES")
-	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tCREATED\tEXPIRES\tUSED")
+	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tROLE\tCREATED\tEXPIRES\tUSED")
 	for _, i := range l.Invites {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", i.ID, i.Name, i.State, when(&i.Created), when(&i.Expires), when(i.UsedAt))
+		role := i.Role
+		if g := formatGrants(i.Grants); g != "-" {
+			role = strings.TrimSpace(role + " " + g)
+		}
+		if role == "" {
+			role = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", i.ID, i.Name, i.State, role, when(&i.Created), when(&i.Expires), when(i.UsedAt))
 	}
 	return tw.Flush()
+}
+
+// parseGrants reads repeated --grant <project>=<role> values.
+func parseGrants(vals []string) (map[string]string, error) {
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	out := map[string]string{}
+	for _, v := range vals {
+		p, r, ok := strings.Cut(v, "=")
+		if !ok || p == "" || r == "" {
+			return nil, fmt.Errorf("--grant %q: want <project>=<role>", v)
+		}
+		out[p] = r
+	}
+	return out, nil
+}
+
+func formatGrants(g map[string]string) string {
+	if len(g) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(g))
+	for p, r := range g {
+		parts = append(parts, p+"="+r)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, " ")
 }
 
 // addOperatorCommand (`avairy core add-operator`) mints ONE operator client cert and emits it in
@@ -195,6 +286,7 @@ func addOperatorCommand() *cli.Command {
 			&cli.StringFlag{Name: "p12", Value: "operator.p12", Usage: "output PKCS#12 file to import into the browser"},
 			&cli.StringFlag{Name: "out-join", Value: "operator.join", Usage: "output join bundle for `avairy tui connect --join-file`"},
 			&cli.StringFlag{Name: "password", Usage: "PKCS#12 password (default: random, printed)"},
+			&cli.StringFlag{Name: "role", Usage: "default role: none, viewer, operator or admin (default: operator for a new user; an existing user keeps theirs)"},
 		),
 		Action: func(_ context.Context, cmd *cli.Command) error {
 			coreURL := "https://" + net.JoinHostPort(cmd.String("advertise"), cmd.String("advertise-port"))
@@ -231,7 +323,7 @@ func addOperatorCommand() *cli.Command {
 			}
 			fmt.Printf("wrote %s — attach with: avairy tui connect --join-file %s\n", cmd.String("out-join"), cmd.String("out-join"))
 			if err := withAccess(cmd, "", func(a operator.AccessAPI) error {
-				return a.RegisterOperatorCert(name, control.SerialHex(cert), cert.NotAfter)
+				return a.RegisterOperatorCert(name, control.SerialHex(cert), cert.NotAfter, cmd.String("role"))
 			}); err != nil {
 				fmt.Fprintln(os.Stderr, "avairy: warning: couldn't record the cert with core (it works, but can't be revoked by name):", err)
 			}

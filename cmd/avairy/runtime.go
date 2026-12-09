@@ -240,7 +240,7 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 		rs.journalEverywhere(a.AgentID, map[string]any{"event": "approval_requested", "id": a.ID, "kind": a.Kind, "summary": a.Summary, "project": id})
 	}
 	rt.approvals.OnResolve = func(a control.Approval, decision string) {
-		rs.journalEverywhere(a.AgentID, map[string]any{"event": "approval_resolved", "id": a.ID, "kind": a.Kind, "summary": a.Summary, "decision": decision, "project": id})
+		rs.journalEverywhere(a.AgentID, map[string]any{"event": "approval_resolved", "id": a.ID, "kind": a.Kind, "summary": a.Summary, "decision": decision, "project": id, "by": a.By})
 	}
 
 	// Owner-less conflicts (DESIGN.md §9, item #19): the operator's seed workspace diverging from a
@@ -251,7 +251,7 @@ func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 		jrnl.Append(journal.KindSystem, "core", map[string]any{"event": "conflict_raised", "id": oc.ID, "path": oc.Path, "source": oc.Source})
 	}
 	rt.conflicts.OnResolve = func(oc control.OperatorConflict, decision string) {
-		jrnl.Append(journal.KindSystem, "core", map[string]any{"event": "conflict_resolved", "id": oc.ID, "path": oc.Path, "decision": decision})
+		jrnl.Append(journal.KindSystem, "core", map[string]any{"event": "conflict_resolved", "id": oc.ID, "path": oc.Path, "decision": decision, "by": oc.By})
 	}
 
 	// The project's operator surface (#18): it yields both the in-process TUI deps (svc.Deps) and
@@ -419,10 +419,10 @@ func (rs *runtimes) wireControl(rt *projectRuntime) {
 		// sync, and git (history, commits, mirror bundles) runs on the owner over the channel.
 		owner := &ownerRepo{store: d.store, id: id, ch: ch}
 		mcpSrv.EnableGit(owner, gitApprover(rt.approvals))
-		rt.svc.Commit = func(message string) (string, error) {
+		rt.svc.Commit = func(message, by string) (string, error) {
 			hash, err := owner.Commit(context.Background(), nil, message)
 			if err == nil {
-				jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "git_commit", "hash": hash, "message": message, "owner": owner.owner()})
+				jrnl.Append(journal.KindSystem, "human", map[string]any{"event": "git_commit", "hash": hash, "message": message, "owner": owner.owner(), "by": by})
 			}
 			return hash, err
 		}
@@ -430,7 +430,7 @@ func (rs *runtimes) wireControl(rt *projectRuntime) {
 	} else {
 		// Seed the canonical hub from the project dir (synced both ways) and, if it's a git repo,
 		// wire history/commit/bundle.
-		var commitFn func(string) (string, error)
+		var commitFn func(message, by string) (string, error)
 		var seedCleanup func()
 		commitFn, bundleFn, seedCleanup = setupSeedWorkspace(ctx, mcpSrv, hub, rt.workDir, rt.conflicts, rt.approvals, jrnl)
 		rt.cleanups = append(rt.cleanups, seedCleanup)
@@ -661,6 +661,7 @@ func (f fleetApprovals) Pending() []control.Approval {
 	var out []control.Approval
 	for _, rt := range rts {
 		for _, p := range rt.approvals.Pending() {
+			p.Project = rt.meta.ID
 			if rt.meta.ID != f.own {
 				p.ID = rt.meta.ID + "/" + p.ID
 				p.Summary = "[" + rt.meta.ID + "] " + p.Summary
@@ -671,13 +672,13 @@ func (f fleetApprovals) Pending() []control.Approval {
 	return out
 }
 
-func (f fleetApprovals) Resolve(id, decision string) bool {
+func (f fleetApprovals) ResolveBy(id, decision, by string) bool {
 	proj, local := f.own, id
 	if p, rest, ok := strings.Cut(id, "/"); ok {
 		proj, local = p, rest
 	}
 	rt := f.rs.get(proj)
-	return rt != nil && rt.approvals.Resolve(local, decision)
+	return rt != nil && rt.approvals.ResolveBy(local, decision, by)
 }
 
 // rosterOf lists the agent ids registered on a project's bus.

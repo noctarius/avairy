@@ -95,6 +95,15 @@ type State struct {
 	// project it works in (the consoles badge agents that also work elsewhere).
 	Project       string              `json:"project,omitempty"`
 	AgentProjects map[string][]string `json:"agentProjects,omitempty"`
+	// Me is who this console acts as and what it may do in this project.
+	Me *Me `json:"me,omitempty"`
+}
+
+// Me is a console's own identity and permissions.
+type Me struct {
+	Name  string `json:"name"`
+	Owner bool   `json:"owner,omitempty"`
+	Perms []Perm `json:"perms"`
 }
 
 // Action request/response bodies.

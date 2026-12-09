@@ -32,6 +32,10 @@ type Approval struct {
 	Reason  string    `json:"reason,omitempty"`
 	Diff    string    `json:"diff,omitempty"` // unified diff for a file edit (#7), shown in the approval card
 	At      time.Time `json:"-"`
+	// Project is the project the request came from, when a console shows several projects' requests.
+	Project string `json:"project,omitempty"`
+	// By is the operator who ruled on it (set on the Approval OnResolve receives; "" on a timeout).
+	By string `json:"by,omitempty"`
 }
 
 // Approvals brokers human-in-the-loop approvals: Ask registers a request and blocks; the
@@ -55,6 +59,7 @@ type Approvals struct {
 type waiter struct {
 	Approval
 	ch chan string
+	by string // who resolved it, set before the verdict is sent on ch
 }
 
 // NewApprovals returns a broker; unanswered requests resolve as DecisionTimeout after timeout
@@ -90,6 +95,7 @@ func (a *Approvals) Ask(ctx context.Context, req Approval) string {
 	select {
 	case d := <-w.ch:
 		decision = d
+		req.By = w.by
 	case <-ctx.Done():
 	case <-timer.C:
 	}
@@ -131,7 +137,12 @@ func (a *Approvals) Pending() []Approval {
 // Resolve delivers the operator's decision to the waiting Ask and clears the request. It
 // reports whether id was still pending (false if it already timed out or was resolved).
 func (a *Approvals) Resolve(id, decision string) bool {
-	w := a.take(id, decision) // critical section in take(); deliver outside the lock
+	return a.ResolveBy(id, decision, "")
+}
+
+// ResolveBy is Resolve recording which operator ruled.
+func (a *Approvals) ResolveBy(id, decision, by string) bool {
+	w := a.take(id, decision, by) // critical section in take(); deliver outside the lock
 	if w == nil {
 		return false
 	}
@@ -141,7 +152,7 @@ func (a *Approvals) Resolve(id, decision string) bool {
 
 // take removes a pending request and records a session-allow grant, returning its waiter (nil
 // if already resolved/timed out). The channel send happens in the caller, lock-free.
-func (a *Approvals) take(id, decision string) *waiter {
+func (a *Approvals) take(id, decision, by string) *waiter {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	w, ok := a.pending[id]
@@ -149,6 +160,7 @@ func (a *Approvals) take(id, decision string) *waiter {
 		return nil
 	}
 	delete(a.pending, id)
+	w.by = by
 	if decision == DecisionAllowForSession {
 		a.sessionAllow[sessionKey(w.AgentID, w.Kind)] = true // auto-allow this kind from here on
 	}

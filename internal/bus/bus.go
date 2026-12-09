@@ -74,6 +74,9 @@ type Message struct {
 	// 👍/👎 reactions: the agent gets the signal without being woken or spending a turn on it.
 	NoWake bool
 	Time   time.Time
+	// By names the operator behind a "human" message when several share a core (their cert's name;
+	// "owner" for the operator token). Agents still see and answer From "human" — one shared inbox.
+	By string `json:",omitempty"`
 }
 
 // Bus routes messages and records them to the journal.
@@ -175,6 +178,12 @@ func (b *Bus) Interrupt(from string, to Addr) Message {
 // next turn) but never wakes it or triggers a turn. For passive feedback like 👍/👎 reactions.
 func (b *Bus) PublishContext(from string, to Addr, body string) Message {
 	return b.publish(Message{From: from, To: to, Body: body, Delivery: agent.DeliverySteer, NoWake: true})
+}
+
+// Send stamps, journals and routes msg as given (From/To/Body/Delivery/Interrupt/NoWake/By); ID
+// and Time are assigned. For callers that need fields the helpers above don't set.
+func (b *Bus) Send(msg Message) Message {
+	return b.publish(msg)
 }
 
 func (b *Bus) publish(msg Message) Message {

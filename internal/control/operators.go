@@ -37,6 +37,33 @@ var (
 	ErrNoMatch       = errors.New("no operator cert or invite matches")
 )
 
+// Operator roles. A user (the name on their operator certs) has a default role and optional
+// per-project roles that override it; what each role may do is the operator package's business.
+const (
+	RoleNone     = "none"     // no access (to that project, or by default)
+	RoleViewer   = "viewer"   // read-only
+	RoleOperator = "operator" // drive the fleet: message, approve, resolve, commit, …
+	RoleAdmin    = "admin"    // also manage projects, operators and node enrollment
+)
+
+// ValidRole reports whether r names a role.
+func ValidRole(r string) bool {
+	switch r {
+	case RoleNone, RoleViewer, RoleOperator, RoleAdmin:
+		return true
+	}
+	return false
+}
+
+// ErrBadRole is returned for an unknown role name.
+var ErrBadRole = errors.New("unknown role (use none, viewer, operator or admin)")
+
+// UserAccess is one user's roles.
+type UserAccess struct {
+	Role     string            `json:"role"`               // default, for every project without its own entry
+	Projects map[string]string `json:"projects,omitempty"` // project id → role
+}
+
 // OperatorCert is one issued operator client cert.
 type OperatorCert struct {
 	Name      string     `json:"name"`
@@ -52,15 +79,19 @@ type OperatorCert struct {
 
 // OperatorInvite is one invite link. Only the token's hash is stored.
 type OperatorInvite struct {
-	ID        string     `json:"id"` // short public id (for listing/revoking), not the secret
-	TokenHash string     `json:"tokenHash"`
-	Name      string     `json:"name"`
-	Created   time.Time  `json:"created"`
-	Expires   time.Time  `json:"expires"`
-	Serial    string     `json:"serial,omitempty"` // the cert last downloaded through it
-	UsedAt    *time.Time `json:"usedAt,omitempty"` // its cert was first seen authenticating
-	Revoked   bool       `json:"revoked,omitempty"`
-	RevokedAt *time.Time `json:"revokedAt,omitempty"`
+	ID        string    `json:"id"` // short public id (for listing/revoking), not the secret
+	TokenHash string    `json:"tokenHash"`
+	Name      string    `json:"name"`
+	Created   time.Time `json:"created"`
+	Expires   time.Time `json:"expires"`
+	Serial    string    `json:"serial,omitempty"` // the cert last downloaded through it
+	// Role / Grants are applied to the user when the invite's cert is issued. An empty Role keeps an
+	// existing user's roles (a new user gets RoleOperator).
+	Role      string            `json:"role,omitempty"`
+	Grants    map[string]string `json:"grants,omitempty"`
+	UsedAt    *time.Time        `json:"usedAt,omitempty"` // its cert was first seen authenticating
+	Revoked   bool              `json:"revoked,omitempty"`
+	RevokedAt *time.Time        `json:"revokedAt,omitempty"`
 }
 
 // State is the invite's state now: open, used, expired or revoked.
@@ -101,8 +132,9 @@ type OperatorRegistry struct {
 }
 
 type operatorData struct {
-	Certs   []OperatorCert   `json:"certs"`
-	Invites []OperatorInvite `json:"invites"`
+	Certs   []OperatorCert         `json:"certs"`
+	Invites []OperatorInvite       `json:"invites"`
+	Users   map[string]*UserAccess `json:"users,omitempty"`
 }
 
 // OpenOperatorRegistry loads dir/operators.json (empty if absent).
@@ -132,18 +164,22 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// Invite creates an invite link for name, valid for ttl. It returns the secret token (shown once;
-// only its hash is stored).
-func (r *OperatorRegistry) Invite(name string, ttl time.Duration) (string, OperatorInvite, error) {
+// Invite creates an invite link for name, valid for ttl, that gives the user role (""→ keep an
+// existing user's roles, RoleOperator for a new one) plus per-project grants once its cert is
+// issued. It returns the secret token (shown once; only its hash is stored).
+func (r *OperatorRegistry) Invite(name string, ttl time.Duration, role string, grants map[string]string) (string, OperatorInvite, error) {
 	if name == "" {
 		return "", OperatorInvite{}, errors.New("invite needs a name")
 	}
 	if ttl <= 0 {
 		return "", OperatorInvite{}, errors.New("invite expiry must be positive")
 	}
+	if err := checkRoles(role, grants); err != nil {
+		return "", OperatorInvite{}, err
+	}
 	token := randomHex(24)
 	now := r.now()
-	inv := OperatorInvite{ID: randomHex(4), TokenHash: hashToken(token), Name: name, Created: now, Expires: now.Add(ttl)}
+	inv := OperatorInvite{ID: randomHex(4), TokenHash: hashToken(token), Name: name, Created: now, Expires: now.Add(ttl), Role: role, Grants: grants}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.data.Invites = append(r.data.Invites, inv)
@@ -202,14 +238,104 @@ func (r *OperatorRegistry) IssueForInvite(ca *CA, token, password string) ([]byt
 	oc := OperatorCert{Name: inv.Name, Serial: SerialHex(cert), Source: "invite", Invite: inv.ID, Created: now, Expires: cert.NotAfter}
 	inv.Serial = oc.Serial
 	r.data.Certs = append(r.data.Certs, oc)
+	r.applyLocked(inv.Name, inv.Role, inv.Grants)
 	return p12, oc, r.saveLocked()
 }
 
-// Register records a cert issued outside an invite (`avairy core add-operator`).
-func (r *OperatorRegistry) Register(name, serial string, expires time.Time) error {
+// Register records a cert issued outside an invite (`avairy core add-operator`) and gives its user
+// role ("" → keep an existing user's roles, RoleOperator for a new one).
+func (r *OperatorRegistry) Register(name, serial string, expires time.Time, role string) error {
+	if err := checkRoles(role, nil); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.data.Certs = append(r.data.Certs, OperatorCert{Name: name, Serial: serial, Source: "add-operator", Created: r.now(), Expires: expires})
+	r.applyLocked(name, role, nil)
+	return r.saveLocked()
+}
+
+func checkRoles(role string, grants map[string]string) error {
+	if role != "" && !ValidRole(role) {
+		return fmt.Errorf("%w: %q", ErrBadRole, role)
+	}
+	for p, g := range grants {
+		if !ValidRole(g) {
+			return fmt.Errorf("%w: %q for project %s", ErrBadRole, g, p)
+		}
+	}
+	return nil
+}
+
+// applyLocked sets a user's roles as an invite or registration asks.
+func (r *OperatorRegistry) applyLocked(name, role string, grants map[string]string) {
+	if r.data.Users == nil {
+		r.data.Users = map[string]*UserAccess{}
+	}
+	u := r.data.Users[name]
+	if u == nil {
+		u = &UserAccess{Role: RoleOperator}
+		r.data.Users[name] = u
+	}
+	if role != "" {
+		u.Role = role
+	}
+	for p, g := range grants {
+		if u.Projects == nil {
+			u.Projects = map[string]string{}
+		}
+		u.Projects[p] = g
+	}
+}
+
+// RoleFor returns name's role in project ("" → the default role). ok is false for a name the
+// registry doesn't know (a cert issued before users existed): callers treat it as an admin, as
+// such certs were before.
+func (r *OperatorRegistry) RoleFor(name, project string) (role string, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u := r.data.Users[name]
+	if u == nil {
+		return "", false
+	}
+	if g, ok := u.Projects[project]; ok && project != "" {
+		return g, true
+	}
+	return u.Role, true
+}
+
+// SetRole sets name's default role, creating the user if needed.
+func (r *OperatorRegistry) SetRole(name, role string) error {
+	if !ValidRole(role) {
+		return fmt.Errorf("%w: %q", ErrBadRole, role)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.applyLocked(name, role, nil)
+	return r.saveLocked()
+}
+
+// Grant sets name's role in one project; role "" removes the project's entry (back to the default).
+func (r *OperatorRegistry) Grant(name, project, role string) error {
+	if project == "" {
+		return errors.New("grant needs a project")
+	}
+	if role != "" && !ValidRole(role) {
+		return fmt.Errorf("%w: %q", ErrBadRole, role)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if role == "" {
+		if u := r.data.Users[name]; u != nil {
+			delete(u.Projects, project)
+		}
+		return r.saveLocked()
+	}
+	if r.data.Users[name] == nil {
+		// A grant alone gives no access elsewhere.
+		r.applyLocked(name, RoleNone, nil)
+	}
+	r.applyLocked(name, "", map[string]string{project: role})
 	return r.saveLocked()
 }
 
@@ -300,19 +426,22 @@ func (r *OperatorRegistry) revokeSerialLocked(serial string, now time.Time) bool
 
 // OperatorList is a snapshot of the registry, newest first.
 type OperatorList struct {
-	Certs   []OperatorCert  `json:"certs"`
-	Invites []InviteListing `json:"invites"`
-	Now     time.Time       `json:"now"`
+	Users   map[string]UserAccess `json:"users"`
+	Certs   []OperatorCert        `json:"certs"`
+	Invites []InviteListing       `json:"invites"`
+	Now     time.Time             `json:"now"`
 }
 
 // InviteListing is an invite with its current state (never its token hash).
 type InviteListing struct {
-	ID      string     `json:"id"`
-	Name    string     `json:"name"`
-	State   string     `json:"state"`
-	Created time.Time  `json:"created"`
-	Expires time.Time  `json:"expires"`
-	UsedAt  *time.Time `json:"usedAt,omitempty"`
+	ID      string            `json:"id"`
+	Name    string            `json:"name"`
+	Role    string            `json:"role,omitempty"`
+	Grants  map[string]string `json:"grants,omitempty"`
+	State   string            `json:"state"`
+	Created time.Time         `json:"created"`
+	Expires time.Time         `json:"expires"`
+	UsedAt  *time.Time        `json:"usedAt,omitempty"`
 }
 
 // List returns every cert and invite.
@@ -320,9 +449,19 @@ func (r *OperatorRegistry) List() OperatorList {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
-	out := OperatorList{Certs: append([]OperatorCert(nil), r.data.Certs...), Now: now}
+	out := OperatorList{Certs: append([]OperatorCert(nil), r.data.Certs...), Now: now, Users: map[string]UserAccess{}}
+	for n, u := range r.data.Users {
+		cp := UserAccess{Role: u.Role}
+		if len(u.Projects) > 0 {
+			cp.Projects = map[string]string{}
+			for p, g := range u.Projects {
+				cp.Projects[p] = g
+			}
+		}
+		out.Users[n] = cp
+	}
 	for _, inv := range r.data.Invites {
-		out.Invites = append(out.Invites, InviteListing{ID: inv.ID, Name: inv.Name, State: inv.State(now), Created: inv.Created, Expires: inv.Expires, UsedAt: inv.UsedAt})
+		out.Invites = append(out.Invites, InviteListing{ID: inv.ID, Name: inv.Name, Role: inv.Role, Grants: inv.Grants, State: inv.State(now), Created: inv.Created, Expires: inv.Expires, UsedAt: inv.UsedAt})
 	}
 	sort.SliceStable(out.Certs, func(i, j int) bool {
 		return out.Certs[i].Created.After(out.Certs[j].Created)

@@ -499,9 +499,31 @@ certificate**, which needs core running with `--tls-auto`:
   until it expires (`--expires`, default 24h); send it to someone else to give them access.
 - **A remote TUI (or a browser, by hand): `avairy core add-operator`** mints one identity and writes
   both a password-protected `operator.p12` and a join bundle for `avairy tui connect --join-file`.
-- **`avairy core operators`** lists issued certificates (with when each was last seen) and invite
-  links; **`avairy core operators revoke <name|serial|invite-id>`** locks them out. Certificates are
-  valid for a year.
+- **`avairy core operators`** lists users, issued certificates (with when each was last seen) and
+  invite links; **`avairy core operators revoke <name|serial|invite-id>`** locks them out.
+  Certificates are valid for a year.
+
+**Users, roles and permissions.** A user is the name on their certificate; the operator token acts as
+`owner` and may do everything. Each user has a default role, optionally overridden per project:
+
+| Role       | May                                                                                                   |
+|------------|-------------------------------------------------------------------------------------------------------|
+| `none`     | nothing — the project is hidden                                                                       |
+| `viewer`   | `view`: watch the stream, state, history and search                                                   |
+| `operator` | also `message`, `interrupt`, `approve`, `resolve`, `consult`, `agents.configure` (model, compact, clear), `commit` |
+| `admin`    | also `projects.manage` (edit, archive, delete, export), `projects.attach`, and — workspace-wide — `projects.create`, `enroll`, `operators.manage` |
+
+```sh
+avairy core invite --name alice --role none --grant api=operator --grant web=viewer
+avairy core operators role alice viewer          # default role
+avairy core operators grant alice api admin      # one project (ungrant to drop it)
+```
+
+Every route checks its permission; consoles hide what you can't use and only list projects you can
+see (approvals from other projects included). Actions are attributed: messages, approvals, conflict
+rulings, commits, consults and project changes record who did them, and other operators' messages
+show their name. A new invite's user defaults to `operator`; whoever creates a project becomes its
+admin. Certificates issued before roles existed keep full access until you set a role.
 
 ## Concepts
 

@@ -3,8 +3,8 @@ package operator
 import (
 	_ "embed"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -21,7 +21,9 @@ const (
 	PathOperators = "/operator/operators"        // GET: issued certs + invites
 	PathInvites   = "/operator/invites"          // POST {name, expires}: new invite link
 	PathRevoke    = "/operator/operators/revoke" // POST {target}: revoke by name, serial or invite id
-	PathRegister  = "/operator/operators"        // POST {name, serial, expires}: record a cert minted by the CLI
+	PathRegister  = "/operator/operators"        // POST {name, serial, expires, role}: record a cert minted by the CLI
+	PathRole      = "/operator/operators/role"   // POST {name, role}: a user's default role
+	PathGrant     = "/operator/operators/grant"  // POST {name, project, role}: a user's role in one project ("" → remove)
 	PathJoin      = "/operator/join/"            // GET <token>: the install page (no auth: the token is the credential)
 )
 
@@ -82,12 +84,20 @@ func (a *Access) certAllowed(r *http.Request) (ok, presented bool) {
 	return false, false
 }
 
-func (a *Access) audit(event string, data map[string]any) {
+func (a *Access) audit(by, event string, data map[string]any) {
 	if a.Journal == nil {
 		return
 	}
-	data["event"] = event
+	data["event"], data["by"] = event, by
 	a.Journal.Append(journal.KindSystem, "human", data)
+}
+
+// InviteRequest describes an invite link to create.
+type InviteRequest struct {
+	Name    string            `json:"name"`
+	Expires string            `json:"expires,omitempty"` // Go duration; "" → DefaultInviteTTL
+	Role    string            `json:"role,omitempty"`    // "" → keep an existing user's roles (new user: operator)
+	Grants  map[string]string `json:"grants,omitempty"`  // project → role
 }
 
 // InviteResult is a freshly created invite link.
@@ -99,52 +109,97 @@ type InviteResult struct {
 }
 
 // AccessAPI manages operator access, served by a running core (*Client) or, with none running, on
-// the registry directly (*Access).
+// the registry directly (*Access, acting as the owner).
 type AccessAPI interface {
-	InviteOperator(name string, ttl time.Duration) (InviteResult, error)
+	InviteOperator(req InviteRequest) (InviteResult, error)
 	ListOperators() (control.OperatorList, error)
 	RevokeOperator(target string) ([]string, error)
-	RegisterOperatorCert(name, serial string, expires time.Time) error
+	RegisterOperatorCert(name, serial string, expires time.Time, role string) error
+	SetOperatorRole(name, role string) error
+	GrantOperator(name, project, role string) error
 }
 
 // RegisterOperatorCert records a cert minted outside an invite (`avairy core add-operator`).
-func (a *Access) RegisterOperatorCert(name, serial string, expires time.Time) error {
-	if err := a.Registry.Register(name, serial, expires); err != nil {
+func (a *Access) RegisterOperatorCert(name, serial string, expires time.Time, role string) error {
+	return a.registerBy(OwnerName, name, serial, expires, role)
+}
+
+func (a *Access) registerBy(by, name, serial string, expires time.Time, role string) error {
+	if err := a.Registry.Register(name, serial, expires, role); err != nil {
 		return err
 	}
-	a.audit("operator_cert_issued", map[string]any{"name": name, "serial": serial, "source": "add-operator"})
+	a.audit(by, "operator_cert_issued", map[string]any{"name": name, "serial": serial, "source": "add-operator", "role": role})
 	return nil
 }
 
-// InviteOperator creates an invite link for name.
-func (a *Access) InviteOperator(name string, ttl time.Duration) (InviteResult, error) {
+// InviteOperator creates an invite link.
+func (a *Access) InviteOperator(req InviteRequest) (InviteResult, error) {
+	return a.inviteBy(OwnerName, req)
+}
+
+func (a *Access) inviteBy(by string, req InviteRequest) (InviteResult, error) {
 	_, base := a.state()
 	if base == "" {
 		return InviteResult{}, ErrInvitesOff
 	}
-	if ttl == 0 {
-		ttl = DefaultInviteTTL
+	ttl := DefaultInviteTTL
+	if req.Expires != "" {
+		d, err := time.ParseDuration(req.Expires)
+		if err != nil {
+			return InviteResult{}, fmt.Errorf("bad expiry: %w", err)
+		}
+		ttl = d
 	}
-	token, inv, err := a.Registry.Invite(name, ttl)
+	token, inv, err := a.Registry.Invite(req.Name, ttl, req.Role, req.Grants)
 	if err != nil {
 		return InviteResult{}, err
 	}
-	a.audit("operator_invited", map[string]any{"name": name, "invite": inv.ID, "expires": inv.Expires})
-	return InviteResult{URL: base + PathJoin + token, ID: inv.ID, Name: name, Expires: inv.Expires}, nil
+	a.audit(by, "operator_invited", map[string]any{"name": req.Name, "invite": inv.ID, "expires": inv.Expires, "role": req.Role, "grants": req.Grants})
+	return InviteResult{URL: base + PathJoin + token, ID: inv.ID, Name: req.Name, Expires: inv.Expires}, nil
 }
 
-// ListOperators lists issued certs and invites.
+// ListOperators lists users, issued certs and invites.
 func (a *Access) ListOperators() (control.OperatorList, error) {
 	return a.Registry.List(), nil
 }
 
 // RevokeOperator revokes every cert/invite matching target (name, serial or invite id).
 func (a *Access) RevokeOperator(target string) ([]string, error) {
+	return a.revokeBy(OwnerName, target)
+}
+
+func (a *Access) revokeBy(by, target string) ([]string, error) {
 	out, err := a.Registry.Revoke(target)
 	if err == nil {
-		a.audit("operator_revoked", map[string]any{"target": target, "revoked": out})
+		a.audit(by, "operator_revoked", map[string]any{"target": target, "revoked": out})
 	}
 	return out, err
+}
+
+// SetOperatorRole sets a user's default role.
+func (a *Access) SetOperatorRole(name, role string) error {
+	return a.setRoleBy(OwnerName, name, role)
+}
+
+func (a *Access) setRoleBy(by, name, role string) error {
+	if err := a.Registry.SetRole(name, role); err != nil {
+		return err
+	}
+	a.audit(by, "operator_role_set", map[string]any{"name": name, "role": role})
+	return nil
+}
+
+// GrantOperator sets a user's role in one project (role "" removes it: back to their default).
+func (a *Access) GrantOperator(name, project, role string) error {
+	return a.grantBy(OwnerName, name, project, role)
+}
+
+func (a *Access) grantBy(by, name, project, role string) error {
+	if err := a.Registry.Grant(name, project, role); err != nil {
+		return err
+	}
+	a.audit(by, "operator_grant_set", map[string]any{"name": name, "project": project, "role": role})
+	return nil
 }
 
 func (s *Server) registerAccessRoutes(mux *http.ServeMux) {
@@ -152,73 +207,103 @@ func (s *Server) registerAccessRoutes(mux *http.ServeMux) {
 	if a == nil {
 		return
 	}
-	mux.HandleFunc("GET "+PathOperators, s.auth(func(w http.ResponseWriter, r *http.Request) {
+	// Managing operators needs operators.manage (a workspace permission).
+	manage := func(h func(w http.ResponseWriter, r *http.Request, by string)) http.HandlerFunc {
+		return s.auth(func(w http.ResponseWriter, r *http.Request) {
+			if !s.require(w, r, PermOperators, "") {
+				return
+			}
+			h(w, r, principalFrom(r.Context()).Name)
+		})
+	}
+	fail := func(w http.ResponseWriter, err error) {
+		switch {
+		case errors.Is(err, ErrInvitesOff):
+			http.Error(w, err.Error(), http.StatusNotImplemented)
+		case errors.Is(err, control.ErrNoMatch):
+			http.Error(w, err.Error(), http.StatusNotFound)
+		default:
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
+	}
+	mux.HandleFunc("GET "+PathOperators, manage(func(w http.ResponseWriter, r *http.Request, _ string) {
 		l, _ := a.ListOperators()
 		writeJSON(w, l)
 	}))
-	mux.HandleFunc("POST "+PathInvites, s.auth(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Name    string `json:"name"`
-			Expires string `json:"expires"` // Go duration; "" → default
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
+	mux.HandleFunc("POST "+PathInvites, manage(func(w http.ResponseWriter, r *http.Request, by string) {
+		var req InviteRequest
+		if !readJSON(w, r, &req) {
 			return
 		}
-		var ttl time.Duration
-		if req.Expires != "" {
-			d, err := time.ParseDuration(req.Expires)
-			if err != nil {
-				http.Error(w, "bad expires: "+err.Error(), http.StatusBadRequest)
-				return
-			}
-			ttl = d
-		}
-		res, err := a.InviteOperator(req.Name, ttl)
-		if errors.Is(err, ErrInvitesOff) {
-			http.Error(w, err.Error(), http.StatusNotImplemented)
-			return
-		}
+		res, err := a.inviteBy(by, req)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			fail(w, err)
 			return
 		}
 		writeJSON(w, res)
 	}))
-	mux.HandleFunc("POST "+PathRegister, s.auth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST "+PathRegister, manage(func(w http.ResponseWriter, r *http.Request, by string) {
 		var req struct {
 			Name    string    `json:"name"`
 			Serial  string    `json:"serial"`
 			Expires time.Time `json:"expires"`
+			Role    string    `json:"role"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" || req.Serial == "" {
+		if !readJSON(w, r, &req) {
+			return
+		}
+		if req.Name == "" || req.Serial == "" {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if err := a.RegisterOperatorCert(req.Name, req.Serial, req.Expires); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+		if err := a.registerBy(by, req.Name, req.Serial, req.Expires, req.Role); err != nil {
+			fail(w, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	mux.HandleFunc("POST "+PathRevoke, s.auth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST "+PathRevoke, manage(func(w http.ResponseWriter, r *http.Request, by string) {
 		var req struct {
 			Target string `json:"target"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Target == "" {
-			http.Error(w, "bad request", http.StatusBadRequest)
+		if !readJSON(w, r, &req) {
 			return
 		}
-		out, err := a.RevokeOperator(req.Target)
-		if errors.Is(err, control.ErrNoMatch) {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
+		out, err := a.revokeBy(by, req.Target)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fail(w, err)
 			return
 		}
 		writeJSON(w, map[string]any{"revoked": out})
+	}))
+	mux.HandleFunc("POST "+PathRole, manage(func(w http.ResponseWriter, r *http.Request, by string) {
+		var req struct {
+			Name string `json:"name"`
+			Role string `json:"role"`
+		}
+		if !readJSON(w, r, &req) {
+			return
+		}
+		if err := a.setRoleBy(by, req.Name, req.Role); err != nil {
+			fail(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	mux.HandleFunc("POST "+PathGrant, manage(func(w http.ResponseWriter, r *http.Request, by string) {
+		var req struct {
+			Name    string `json:"name"`
+			Project string `json:"project"`
+			Role    string `json:"role"`
+		}
+		if !readJSON(w, r, &req) {
+			return
+		}
+		if err := a.grantBy(by, req.Name, req.Project, req.Role); err != nil {
+			fail(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}))
 
 	// The install page and its calls: no operator auth — the invite token in the path is the
@@ -281,7 +366,7 @@ func (s *Server) registerAccessRoutes(mux *http.ServeMux) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		a.audit("operator_cert_issued", map[string]any{"name": oc.Name, "serial": oc.Serial, "invite": oc.Invite})
+		a.audit(oc.Name, "operator_cert_issued", map[string]any{"name": oc.Name, "serial": oc.Serial, "invite": oc.Invite})
 		writeJSON(w, map[string]any{
 			"name": oc.Name, "serial": oc.Serial, "expires": oc.Expires, "password": password,
 			"filename": "avairy-" + oc.Name + ".p12", "p12": base64.StdEncoding.EncodeToString(p12),
@@ -301,18 +386,14 @@ func (s *Server) registerAccessRoutes(mux *http.ServeMux) {
 
 // --- client ---
 
-// InviteOperator asks core for an invite link for name (ttl 0 → core's default).
-func (c *Client) InviteOperator(name string, ttl time.Duration) (InviteResult, error) {
-	req := map[string]string{"name": name}
-	if ttl > 0 {
-		req["expires"] = ttl.String()
-	}
+// InviteOperator asks core for an invite link.
+func (c *Client) InviteOperator(req InviteRequest) (InviteResult, error) {
 	var out InviteResult
 	err := c.post(PathInvites, req, &out)
 	return out, err
 }
 
-// ListOperators lists core's issued operator certs and invites.
+// ListOperators lists core's users, issued operator certs and invites.
 func (c *Client) ListOperators() (control.OperatorList, error) {
 	var out control.OperatorList
 	err := c.get(PathOperators, &out)
@@ -329,6 +410,16 @@ func (c *Client) RevokeOperator(target string) ([]string, error) {
 }
 
 // RegisterOperatorCert records a CLI-minted operator cert with core.
-func (c *Client) RegisterOperatorCert(name, serial string, expires time.Time) error {
-	return c.post(PathRegister, map[string]any{"name": name, "serial": serial, "expires": expires}, nil)
+func (c *Client) RegisterOperatorCert(name, serial string, expires time.Time, role string) error {
+	return c.post(PathRegister, map[string]any{"name": name, "serial": serial, "expires": expires, "role": role}, nil)
+}
+
+// SetOperatorRole sets a user's default role.
+func (c *Client) SetOperatorRole(name, role string) error {
+	return c.post(PathRole, map[string]string{"name": name, "role": role}, nil)
+}
+
+// GrantOperator sets (role "" removes) a user's role in one project.
+func (c *Client) GrantOperator(name, project, role string) error {
+	return c.post(PathGrant, map[string]string{"name": name, "project": project, "role": role}, nil)
 }
