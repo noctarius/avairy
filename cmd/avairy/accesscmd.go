@@ -91,8 +91,8 @@ func inviteCommand() *cli.Command {
 		Action: func(_ context.Context, cmd *cli.Command) error {
 			return withAccess(cmd, offlineInviteBase(cmd), func(a operator.AccessAPI) error {
 				res, err := a.InviteOperator(cmd.String("name"), cmd.Duration("expires"))
-				if errors.Is(err, operator.ErrInvitesOff) && cmd.String("advertise") == "" {
-					return fmt.Errorf("%w — or, with core not running here, pass --advertise <host> for the link", err)
+				if _, local := a.(*operator.Access); local && errors.Is(err, operator.ErrInvitesOff) {
+					return errors.New("no core is running in this workspace — start it (`avairy core run --tls-auto --advertise <host> …`) and invite again, or pass --advertise <host> to create the link now")
 				}
 				if err != nil {
 					return err
