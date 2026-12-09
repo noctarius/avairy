@@ -163,7 +163,7 @@ func isGitRepo(dir string) bool {
 // openCoreProject opens project m's durable, segmented journal (DESIGN.md §10; memory-only if that
 // fails), builds its bus/board/MCP server on it, and resumes the board + blackboard from the last
 // snapshot plus the journal tail after it.
-func openCoreProject(store *project.Store, m project.Meta) (*coreProject, error) {
+func openCoreProject(store *project.Store, m project.Meta, pr *progress) (*coreProject, error) {
 	if m.Archived {
 		return nil, fmt.Errorf("%w: %s (unarchive it first)", project.ErrArchived, m.ID)
 	}
@@ -192,6 +192,7 @@ func openCoreProject(store *project.Store, m project.Meta) (*coreProject, error)
 	// idempotent (last-write-wins), so when the snapshot is very recent we widen the tail back to
 	// ~ring capacity, which harmlessly re-applies a few records and refills the live in-memory tail
 	// for the TUI/console backfill.
+	done := pr.step("%s: reading journal", m.ID)
 	resumeSeq, err := board.LoadSnapshot(p.snapshotPath(), p.board, bb)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "avairy: project %s: load snapshot (replaying full journal): %v\n", m.ID, err)
@@ -208,6 +209,8 @@ func openCoreProject(store *project.Store, m project.Meta) (*coreProject, error)
 	if p.jf != nil {
 		p.jf.Memory.Restore(decodeRecords(tail)) // seed the live ring from the tail
 	}
+	head, _ := journal.HeadSeq(p.dir)
+	done("%s records, replayed %s since the last snapshot", thousands(int(head)), thousands(len(tail)))
 	return p, nil
 }
 

@@ -41,6 +41,7 @@ type runtimeDeps struct {
 	localBase   string            // http://127.0.0.1:<port>: the loopback bus + operator API
 	coreJournal journal.Log       // core-wide audit trail (nil → not recorded)
 	retention   journal.Retention // how much sealed journal history projects keep (zero → all)
+	progress    *progress         // startup reporting (nil → silent; goes quiet once the console opens)
 	access      *operator.Access  // operator certs, invites, revocation (nil → any CA-signed operator cert)
 }
 
@@ -214,7 +215,7 @@ func (rs *runtimes) stopAll() {
 // primary.
 func (rs *runtimes) start(m project.Meta) (*projectRuntime, error) {
 	d := rs.deps
-	p, err := openCoreProject(d.store, m)
+	p, err := openCoreProject(d.store, m, d.progress)
 	if err != nil {
 		return nil, err
 	}
@@ -396,11 +397,13 @@ func (rs *runtimes) wireControl(rt *projectRuntime) {
 	// Restore the canonical hub from disk so a core restart doesn't lose state (DESIGN.md §9);
 	// persist it periodically and on stop. Contents live in a content-addressed blob store; only
 	// the index is held in memory and rewritten (an older hub.json snapshot is imported once).
+	doneHub := d.progress.step("%s: loading the file hub", id)
 	hub, err := workspace.OpenHub(rt.hubDir(), rt.hubPath())
 	if err != nil {
 		d.httpLog.Printf("avairy: project %s: open hub (starting empty, in memory): %v", id, err)
 		hub = workspace.NewHub()
 	}
+	doneHub("%s files", thousands(len(hub.List())))
 	rt.cleanups = append(rt.cleanups, func() {
 		if err := hub.Save(rt.hubPath()); err != nil {
 			d.httpLog.Printf("avairy: project %s: persist hub: %v", id, err)
@@ -432,7 +435,9 @@ func (rs *runtimes) wireControl(rt *projectRuntime) {
 		// wire history/commit/bundle.
 		var commitFn func(message, by string) (string, error)
 		var seedCleanup func()
+		doneSeed := d.progress.step("%s: scanning %s", id, rt.workDir)
 		commitFn, bundleFn, seedCleanup = setupSeedWorkspace(ctx, mcpSrv, hub, rt.workDir, rt.conflicts, rt.approvals, jrnl)
+		doneSeed("in sync with the hub")
 		rt.cleanups = append(rt.cleanups, seedCleanup)
 		rt.svc.Commit = commitFn // operator /commit over the API/TUI (nil when no git repo)
 	}

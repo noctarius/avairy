@@ -239,11 +239,23 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 
 	// An LLM-backed fresh look / dispatch picker needs a real agent family, so it's gated to -live or
 	// a control server (a -demo mock loop must not spend credits).
+	// Report startup as it goes: reading journals and scanning project dirs can take a while.
+	pr := newProgress()
+	if *send != "" {
+		pr = nil // one-shot: its output is the journal
+	}
+	var active []string
+	for _, m := range projects.List() {
+		if !m.Archived {
+			active = append(active, m.ID)
+		}
+	}
+	pr.note("starting core in %s — %d project(s): %s (opening %s first)", projects.Root(), len(active), strings.Join(active, ", "), meta.ID)
 	rs := newRuntimes(ctx, runtimeDeps{
 		store: projects, family: *family, model: *model, gateEdits: *gateEdits,
 		budget: *budget, agentBudget: *agentBudget, realAgents: *live || *advertise != "",
 		controlOn: *advertise != "", opToken: opToken, web: *web, httpLog: httpLog, localBase: localBase,
-		coreJournal: logOf(coreJournal), retention: retention, access: access,
+		coreJournal: logOf(coreJournal), retention: retention, access: access, progress: pr,
 	})
 	defer rs.stopAll()
 	primary, err := rs.start(meta)
@@ -309,6 +321,7 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	}
 	if *headless {
 		// Serve without a TUI: nodes enroll/sync and agents work; block until interrupted.
+		pr.finish("ready")
 		fmt.Println("avairy: serving headless (no TUI) — ctrl+c to stop")
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -319,6 +332,7 @@ func runCore(_ context.Context, cmd *cli.Command, headlessMode bool) error {
 	// The attached TUI runs in-process against the same operator surface a remote client uses. It
 	// opens on the primary project; /project <id> reopens it on another running project.
 	current := primary
+	pr.finish("ready — opening the console")
 	for {
 		deps := current.svc.Deps()
 		deps.Project = current.meta.ID
