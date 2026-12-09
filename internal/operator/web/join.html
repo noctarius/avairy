@@ -312,6 +312,14 @@
         $("sub").textContent = "Invite for " + s.name + " · expires " + new Date(s.expires).toLocaleString();
         $("caLink").href = base + "/ca.crt";
         $("flow").hidden = false;
+        if (s.issued) {
+          // A certificate was already downloaded from this link (e.g. before a browser restart):
+          // wait for it rather than making a new one, which would retire the imported one.
+          $("issue").textContent = "Download a new certificate";
+          $("certIntro").textContent =
+            "A certificate was already downloaded from this link. If you imported it, just wait below. Downloading a new one retires the previous one.";
+          poll();
+        }
       }
 
       $("issue").onclick = async () => {

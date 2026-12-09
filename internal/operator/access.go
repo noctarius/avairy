@@ -253,7 +253,7 @@ func (s *Server) registerAccessRoutes(mux *http.ServeMux) {
 		ca, _ := a.state()
 		writeJSON(w, map[string]any{
 			"name": inv.Name, "state": inv.State(time.Now()), "expires": inv.Expires,
-			"installed": installed, "tls": r.TLS != nil, "canIssue": ca != nil, "console": s.web,
+			"installed": installed, "issued": inv.Serial != "", "tls": r.TLS != nil, "canIssue": ca != nil, "console": s.web,
 		})
 	})
 	mux.HandleFunc("POST "+PathJoin+"{token}/cert", func(w http.ResponseWriter, r *http.Request) {
